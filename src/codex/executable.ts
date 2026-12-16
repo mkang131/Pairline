@@ -3,11 +3,12 @@ import { constants } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 
-export async function findCodex(configuredPath: string): Promise<string> {
+export async function findCodex(configuredPath: string, preferredPath?: string): Promise<string> {
   if (configuredPath) {
     if (isAbsolute(configuredPath) && await isExecutable(configuredPath)) return configuredPath;
     throw new Error("Укажите абсолютный путь к исполняемому файлу Codex в настройке pairline.codexPath.");
   }
+  if (preferredPath && isAbsolute(preferredPath) && await isExecutable(preferredPath)) return preferredPath;
 
   const windows = process.platform === "win32";
   const npmDirectory = windows && process.env.APPDATA ? join(process.env.APPDATA, "npm") : undefined;
