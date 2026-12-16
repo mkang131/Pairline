@@ -23,15 +23,21 @@ export class Preview implements vscode.Disposable, vscode.TextDocumentContentPro
     rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
   });
   private editor: vscode.TextEditor | undefined;
+  private rendered: Patch | undefined;
+  private visible = false;
   private diff: { before: vscode.Uri; after: vscode.Uri; original: string; updated: string } | undefined;
   private sequence = 0;
 
   render(editor: vscode.TextEditor, proposal: Proposal): void {
+    if (this.editor === editor && this.rendered === proposal.patch) return;
     if (this.editor !== editor) this.hide();
     this.editor = editor;
+    this.rendered = proposal.patch;
     const range = patchRange(editor.document, proposal.patch);
     const hover = new vscode.MarkdownString();
-    hover.appendMarkdown("**Pairline** · `Tab` применить · `Esc` скрыть\n\n");
+    hover.appendMarkdown(needsFullPreview(proposal.patch)
+      ? "**Pairline** · `Tab` открыть diff · `Esc` скрыть\n\n"
+      : "**Pairline** · `Tab` применить · `Esc` скрыть\n\n");
     if (proposal.patch.after) hover.appendCodeblock(proposal.patch.after, proposal.snapshot.language);
     else hover.appendText("Удалить выделенный фрагмент.");
     if (proposal.patch.before) {
@@ -45,14 +51,21 @@ export class Preview implements vscode.Disposable, vscode.TextDocumentContentPro
       hoverMessage: hover,
       renderOptions: { after: { contentText: previewText(proposal.patch) } },
     }]);
-    void vscode.commands.executeCommand("setContext", "pairline.suggestionVisible", true);
+    this.setVisible(true);
   }
 
   hide(): void {
     this.editor?.setDecorations(this.target, []);
     this.editor?.setDecorations(this.ghost, []);
     this.editor = undefined;
-    void vscode.commands.executeCommand("setContext", "pairline.suggestionVisible", false);
+    this.rendered = undefined;
+    this.setVisible(false);
+  }
+
+  private setVisible(visible: boolean): void {
+    if (this.visible === visible) return;
+    this.visible = visible;
+    void vscode.commands.executeCommand("setContext", "pairline.suggestionVisible", visible);
   }
 
   ownsDiff(document: vscode.TextDocument): boolean {
@@ -60,22 +73,29 @@ export class Preview implements vscode.Disposable, vscode.TextDocumentContentPro
     return uri === this.diff?.after.toString() || uri === this.diff?.before.toString();
   }
 
-  async showDiff(document: vscode.TextDocument, proposal: Proposal, replacement: string): Promise<void> {
+  showsCurrentDiff(document: vscode.TextDocument): boolean {
+    const diff = this.diff;
+    if (!diff || !this.ownsDiff(document)) return false;
+    const after = vscode.workspace.textDocuments.find(entry => entry.uri.toString() === diff.after.toString());
+    return after?.getText().replaceAll("\r\n", "\n") === diff.updated.replaceAll("\r\n", "\n");
+  }
+
+  async showDiff(document: vscode.TextDocument, proposal: Proposal): Promise<void> {
     const extension = /\.[a-z0-9]+$/i.exec(document.fileName)?.[0] ?? ".txt";
     const path = `/pairline-${++this.sequence}${extension}`;
     this.diff = {
       before: vscode.Uri.from({ scheme: diffScheme, path, query: "before" }),
       after: vscode.Uri.from({ scheme: diffScheme, path, query: "after" }),
       original: proposal.snapshot.text,
-      updated: updatedExcerpt(proposal, replacement),
+      updated: updatedExcerpt(proposal),
     };
     await vscode.commands.executeCommand("vscode.diff", this.diff.before, this.diff.after,
       "Pairline · Предложение", { viewColumn: vscode.ViewColumn.Beside, preview: true });
   }
 
-  updateDiff(proposal: Proposal, replacement: string): void {
+  updateDiff(proposal: Proposal): void {
     if (!this.diff) return;
-    this.diff.updated = updatedExcerpt(proposal, replacement);
+    this.diff.updated = updatedExcerpt(proposal);
     this.changes.fire(this.diff.after);
   }
 
@@ -104,15 +124,19 @@ export function patchRange(document: vscode.TextDocument, patch: Patch): vscode.
   return new vscode.Range(document.positionAt(patch.start), document.positionAt(patch.end));
 }
 
+export function needsFullPreview({ before, after }: Patch): boolean {
+  return before.length > 104 || after.length > 104 || /[\r\n]/.test(before) || /[\r\n]/.test(after);
+}
+
 function previewText(patch: Patch): string {
-  if (!patch.after) return "− удалить · Tab";
+  if (!patch.after) return needsFullPreview(patch) ? "− удалить · Tab показать diff" : "− удалить · Tab";
   const lines = patch.after.split(/\r\n|\n|\r/);
   const firstLine = lines[0].length > 104 ? `${lines[0].slice(0, 104)}…` : lines[0];
   const rest = lines.length > 1 ? ` · +${lines.length - 1} строк` : "";
   return `${firstLine || "↵"}${rest}`;
 }
 
-function updatedExcerpt({ snapshot, patch }: Proposal, replacement: string): string {
-  return snapshot.text.slice(0, patch.start - snapshot.offset) + replacement
+function updatedExcerpt({ snapshot, patch }: Proposal): string {
+  return snapshot.text.slice(0, patch.start - snapshot.offset) + patch.after
     + snapshot.text.slice(patch.end - snapshot.offset);
 }

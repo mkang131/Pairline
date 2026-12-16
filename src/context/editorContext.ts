@@ -5,19 +5,17 @@ const contextRadius = 2100;
 
 interface Excerpt {
   offset: number;
+  firstLine: number;
   text: string;
 }
 
 export class EditorContext {
-  private previous: (Excerpt & { uri: string; version: number }) | undefined;
   private recent: RecentChange[] = [];
   private lastChange: { uri: string; version: number; offset: number; time: number } | undefined;
 
-  reset(editor?: vscode.TextEditor): void {
+  reset(): void {
     this.recent = [];
     this.lastChange = undefined;
-    this.previous = undefined;
-    if (editor) this.remember(editor.document, editor.document.offsetAt(editor.selection.active));
   }
 
   record(event: vscode.TextDocumentChangeEvent): void {
@@ -28,16 +26,10 @@ export class EditorContext {
     const now = Date.now();
     if (this.lastChange?.uri !== uri || now - this.lastChange.time > 4000) this.recent = [];
 
-    const old = this.previous;
-    const start = change.rangeOffset - (old?.offset ?? 0);
-    const end = start + change.rangeLength;
-    const removed = old?.uri === uri && old.version === document.version - 1 && start >= 0 && end <= old.text.length
-      ? old.text.slice(start, end)
-      : null;
     this.recent = [...this.recent.slice(-5), {
       fileLine: change.range.start.line + 1,
-      removed: removed?.slice(0, 360) ?? null,
-      inserted: change.text.slice(0, 360),
+      removedLength: change.rangeLength,
+      insertedLength: change.text.length,
     }];
 
     let offset = change.rangeOffset + change.text.length;
@@ -45,7 +37,6 @@ export class EditorContext {
       if (other.rangeOffset < change.rangeOffset) offset += other.text.length - other.rangeLength;
     }
     this.lastChange = { uri, version: document.version, offset, time: now };
-    this.remember(document, offset);
   }
 
   capture(editor: vscode.TextEditor, followChange: boolean): Snapshot {
@@ -66,10 +57,6 @@ export class EditorContext {
       recentChanges: change?.uri === uri && Date.now() - change.time <= 4000 ? [...this.recent] : [],
     };
   }
-
-  private remember(document: vscode.TextDocument, center: number): void {
-    this.previous = { ...readExcerpt(document, center), uri: document.uri.toString(), version: document.version };
-  }
 }
 
 function readExcerpt(document: vscode.TextDocument, center: number): Excerpt {
@@ -80,5 +67,5 @@ function readExcerpt(document: vscode.TextDocument, center: number): Excerpt {
   const end = right.character && right.line > middle.line && right.line < document.lineCount - 1
     ? new vscode.Position(right.line, 0)
     : right;
-  return { offset: document.offsetAt(start), text: document.getText(new vscode.Range(start, end)) };
+  return { offset: document.offsetAt(start), firstLine: start.line + 1, text: document.getText(new vscode.Range(start, end)) };
 }

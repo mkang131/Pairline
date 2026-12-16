@@ -3,7 +3,7 @@
   "displayName": "Pairline",
   "description": "Предлагает следующую небольшую правку кода через Codex прямо в редакторе.",
   "publisher": "pairline-local",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "engines": {
     "vscode": "^1.100.0"
@@ -29,7 +29,7 @@
     "build": "tsc -p .",
     "watch": "tsc -p . --watch",
     "test": "npm run build && node --test test/*.test.cjs",
-    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=dist/codex/rpc.js --test-coverage-include=dist/codex/turn.js --test-coverage-include=dist/suggestions/patch.js --test-coverage-lines=85 --test-coverage-branches=70 test/*.test.cjs",
+    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=dist/codex/rpc.js --test-coverage-include=dist/codex/turn.js --test-coverage-include=dist/codex/rateLimits.js --test-coverage-include=dist/suggestions/patch.js --test-coverage-lines=85 --test-coverage-branches=70 test/*.test.cjs",
     "vscode:prepublish": "npm run build",
     "test:editor": "npm run build && node test/run-editor.cjs",
     "test:codex": "npm run build && node test/live-codex.cjs",
@@ -91,11 +91,21 @@
         "command": "pairline.toggle",
         "category": "Pairline",
         "title": "Включить или приостановить подсказки"
+      },
+      {
+        "command": "pairline.toggleFolder",
+        "category": "Pairline",
+        "title": "Настроить автоподсказки для этой папки"
+      },
+      {
+        "command": "pairline.refreshLimits",
+        "category": "Pairline",
+        "title": "Обновить лимиты Codex"
       }
     ],
     "keybindings": [
       {
-        "command": "pairline.accept",
+        "command": "pairline.acceptInline",
         "key": "tab",
         "when": "pairline.suggestionVisible && editorTextFocus && !editorReadonly && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !editorTabMovesFocus && !editorHasMultipleSelections"
       },
@@ -126,7 +136,14 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "description": "Запрашивать предложения после правок в активном редакторе."
+          "description": "Запрашивать предложения после правок в папках, для которых включены автоподсказки Pairline."
+        },
+        "pairline.excludedPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "application",
+          "description": "Дополнительные шаблоны путей, содержимое которых Pairline исключает из запросов. Используйте шаблоны VS Code, например **/local-config.json."
         },
         "pairline.debounceMs": {
           "type": "integer",

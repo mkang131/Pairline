@@ -35,7 +35,7 @@ export class RpcConnection {
     this.child.on("close", code => this.close(new Error(`Codex App Server завершился (код ${code ?? "—"}).`)));
   }
 
-  request<T>(method: string, params: object, timeout = 10000): Promise<T> {
+  request<T>(method: string, params?: object, timeout = 10000): Promise<T> {
     if (this.failure) return Promise.reject(this.failure);
     const id = ++this.id;
     return new Promise<T>((resolve, reject) => {
