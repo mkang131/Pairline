@@ -1,0 +1,82 @@
+name: Pairline CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Pairline CI
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
+          $version = node -p "require('./package.json').version"
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag and package.json version must match.' }
+      - name: Unit tests
+        run: npm test
+      - name: Set up VS Code
+        shell: pwsh
+        env:
+          VSCODE_VERSION: '1.100.3'
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'vscode.zip'
+          $vscode = Join-Path $env:RUNNER_TEMP 'vscode'
+          $download = "https://update.code.visualstudio.com/$env:VSCODE_VERSION/win32-x64-archive/stable"
+          Invoke-WebRequest -Uri $download -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          Expand-Archive -LiteralPath $archive -DestinationPath $vscode
+          $executable = Join-Path $vscode 'Code.exe'
+          if (-not (Test-Path -LiteralPath $executable)) { throw 'Code.exe is missing from the VS Code archive.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "PAIRLINE_VSCODE_PATH=$executable"
+      - name: Test in VS Code
+        run: npm run test:editor -- "$env:PAIRLINE_VSCODE_PATH"
+      - name: Build VSIX
+        run: npm run package
+      - name: Deliver VSIX
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pairline-vsix
+          path: pairline-*.vsix
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pairline-vsix
+      - name: Publish tested VSIX
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" pairline-*.vsix --verify-tag --generate-notes

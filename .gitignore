@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.pairline-build/
+*.vsix
+*.log
+.env
+.env.*
+!.env.example

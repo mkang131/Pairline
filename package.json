@@ -1,0 +1,159 @@
+{
+  "name": "pairline",
+  "displayName": "Pairline",
+  "description": "Предлагает следующую небольшую правку кода через Codex прямо в редакторе.",
+  "publisher": "pairline-local",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Machine Learning",
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "watch": "tsc -p . --watch",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "vscode:prepublish": "npm run build",
+    "test:editor": "npm run build && node test/run-editor.cjs",
+    "test:codex": "npm run build && node test/live-codex.cjs",
+    "package": "vsce package --allow-missing-repository --skip-license --no-dependencies --no-rewrite-relative-links"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "pairline.actions",
+        "category": "Pairline",
+        "title": "Действия"
+      },
+      {
+        "command": "pairline.suggest",
+        "category": "Pairline",
+        "title": "Предложить правку"
+      },
+      {
+        "command": "pairline.accept",
+        "category": "Pairline",
+        "title": "Применить предложение"
+      },
+      {
+        "command": "pairline.dismiss",
+        "category": "Pairline",
+        "title": "Отклонить предложение"
+      },
+      {
+        "command": "pairline.diff",
+        "category": "Pairline",
+        "title": "Показать diff"
+      },
+      {
+        "command": "pairline.edit",
+        "category": "Pairline",
+        "title": "Изменить предложение"
+      },
+      {
+        "command": "pairline.revise",
+        "category": "Pairline",
+        "title": "Попросить Codex переделать"
+      },
+      {
+        "command": "pairline.signIn",
+        "category": "Pairline",
+        "title": "Войти через ChatGPT"
+      },
+      {
+        "command": "pairline.checkConnection",
+        "category": "Pairline",
+        "title": "Проверить подключение"
+      },
+      {
+        "command": "pairline.selectModel",
+        "category": "Pairline",
+        "title": "Выбрать модель Codex"
+      },
+      {
+        "command": "pairline.toggle",
+        "category": "Pairline",
+        "title": "Включить или приостановить подсказки"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "pairline.accept",
+        "key": "tab",
+        "when": "pairline.suggestionVisible && editorTextFocus && !editorReadonly && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !editorTabMovesFocus && !editorHasMultipleSelections"
+      },
+      {
+        "command": "pairline.dismiss",
+        "key": "escape",
+        "when": "pairline.suggestionVisible && editorTextFocus && !suggestWidgetVisible && !inSnippetMode"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "pairline.diff",
+          "when": "pairline.suggestionVisible",
+          "group": "1_modification@81"
+        },
+        {
+          "command": "pairline.edit",
+          "when": "pairline.suggestionVisible",
+          "group": "1_modification@82"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Pairline",
+      "properties": {
+        "pairline.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Запрашивать предложения после правок в активном редакторе."
+        },
+        "pairline.debounceMs": {
+          "type": "integer",
+          "default": 450,
+          "minimum": 150,
+          "maximum": 3000,
+          "scope": "application",
+          "description": "Пауза после ручной правки перед запросом в Codex, в миллисекундах."
+        },
+        "pairline.codexPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Абсолютный путь к исполняемому файлу Codex. Пустое значение включает автоматический поиск."
+        },
+        "pairline.model": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Идентификатор модели из списка Codex. Пустое значение использует модель по умолчанию."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/vscode": "1.100.0",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "5.9.3"
+  }
+}
