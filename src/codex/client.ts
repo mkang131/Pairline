@@ -34,6 +34,7 @@ interface Options {
   cwd: string;
   version: string;
   executablePath: () => string;
+  preferredExecutable?: () => string | undefined;
   model: () => string;
   onRateLimits?: (notification: unknown) => void;
   onAccountChanged?: () => void;
@@ -49,6 +50,8 @@ export class SignInRequired extends Error {
 const codexArgs = [
   "app-server", "--listen", "stdio://",
   "-c", 'model_provider="openai"',
+  // Use a baseline supported by older CLIs when a newer client has set a higher level.
+  "-c", 'model_reasoning_effort="low"',
   "-c", 'forced_login_method="chatgpt"',
   "-c", "features.shell_tool=false",
   "-c", "features.shell_snapshot=false",
@@ -170,7 +173,7 @@ export class CodexClient {
   }
 
   private async openConnection(): Promise<Session> {
-    const executable = await findCodex(this.options.executablePath());
+    const executable = await findCodex(this.options.executablePath(), this.options.preferredExecutable?.());
     await mkdir(this.options.cwd, { recursive: true });
     const rpc = new RpcConnection(executable, codexArgs, this.options.cwd);
     try {

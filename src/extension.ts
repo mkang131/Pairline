@@ -26,6 +26,7 @@ export function activate(context: vscode.ExtensionContext): void {
     cwd: join(context.globalStorageUri.fsPath, "codex"),
     version: String(context.extension.packageJSON.version),
     executablePath: () => configuration().get("codexPath", "").trim(),
+    preferredExecutable: bundledCodex,
     model: () => configuration().get("model", "").trim(),
     trace: message => log.debug(message),
     onRateLimits: event => limits.updateFromServer(event),
@@ -176,4 +177,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (currentState === "idle") showState("error", error instanceof Error ? error.message : "Codex недоступен.");
     void limits.refresh();
   });
+}
+
+function bundledCodex(): string | undefined {
+  if (process.platform !== "win32" || process.arch !== "x64") return undefined;
+  const extension = vscode.extensions.getExtension("openai.chatgpt");
+  return extension && join(extension.extensionPath, "bin", "windows-x86_64", "codex.exe");
 }
