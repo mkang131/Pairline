@@ -35,9 +35,31 @@ test("ignores out-of-window, fractional, malformed and empty edits", () => {
   }
 });
 
+test("rejects replacements that are too large or have invalid field types", () => {
+  const snapshot = excerpt(Array.from({ length: 14 }, (_, line) => `line ${line}`).join("\n"));
+  for (const value of ["null", edit("1", 1, "new"), edit(1, 1, null), edit(1, 13, "new"), edit(1, 1, "x".repeat(3001))]) {
+    assert.equal(parsePatch(value, snapshot), undefined);
+  }
+});
+
+test("can delete a line including its newline without removing the following line", () => {
+  const snapshot = excerpt("remove\r\nkeep\r\n", "\r\n");
+  assert.deepEqual(parsePatch(edit(1, 2, "keep"), snapshot), {
+    start: 100, end: 108, before: "remove\r\n", after: "",
+  });
+});
+
 test("sends the excerpt and does not send its absolute URI", () => {
   const input = JSON.parse(makeInput(excerpt("first\nsecond")));
   assert.deepEqual(input.excerpt, ["1 | first", "2 | second"]);
   assert.deepEqual(input.cursor, { line: 2, column: 4 });
   assert.equal(input.uri, undefined);
+});
+
+test("a revision sends the visible draft and the new instruction within the same excerpt", () => {
+  const input = JSON.parse(makeInput({ ...excerpt("first"), cursor: null }, {
+    start: 100, end: 105, before: "first", after: "second", instruction: "keep the casing",
+  }));
+  assert.equal(input.cursor, undefined);
+  assert.deepEqual(input.revision, { before: "first", proposedText: "second", instruction: "keep the casing" });
 });

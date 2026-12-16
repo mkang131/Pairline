@@ -27,11 +27,13 @@ npm run package
 
 Для запуска Extension Development Host откройте эту папку в VS Code и нажмите `F5`. Архитектура и сценарии проверки описаны в [ARCHITECTURE.md](./ARCHITECTURE.md).
 
-Команда `npm run test:editor` прогоняет сценарий правки в изолированном VS Code. Сценарий использует тестовые ответы Codex. Подключение к установленному Codex CLI можно проверить через `npm run test:codex`.
+Команда `npm run test:coverage` измеряет покрытие транспорта JSON-RPC, цикла запроса Codex и обработки правок. Порог для этих модулей составляет 85% строк и 70% ветвей. `npm run test:editor` прогоняет сценарий правки в изолированном VS Code с тестовыми ответами Codex. Подключение к установленному Codex CLI можно проверить через `npm run test:codex`.
 
 ## CI/CD
 
 Каждая функция и каждое исправление проходят через отдельную ветку и pull request в `main`. Сливайте PR после успешного `Pairline CI`. [Правила проекта](./AGENTS.md)
+
+Локальный Git-хук блокирует прямой push и удаление `main` из этого клона. В новом клоне его можно включить командой `git config --local core.hooksPath .githooks`. Серверная конфигурация для `main` хранится в [main-ruleset.json](./.github/main-ruleset.json). Для её применения к приватному репозиторию GitHub требует тариф с поддержкой rulesets. [Документация GitHub](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets)
 
 GitHub Actions запускает модульные тесты, интеграционную проверку в VS Code на Windows и сборку `.vsix` на PR и после слияния в `main`. После успешного прогона для `main` установочный файл доступен в **Actions → Artifacts → pairline-vsix**. Тесты в CI работают без авторизации в ChatGPT.
 

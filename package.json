@@ -29,6 +29,7 @@
     "build": "tsc -p .",
     "watch": "tsc -p . --watch",
     "test": "npm run build && node --test test/*.test.cjs",
+    "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=dist/codex/rpc.js --test-coverage-include=dist/codex/turn.js --test-coverage-include=dist/suggestions/patch.js --test-coverage-lines=85 --test-coverage-branches=70 test/*.test.cjs",
     "vscode:prepublish": "npm run build",
     "test:editor": "npm run build && node test/run-editor.cjs",
     "test:codex": "npm run build && node test/live-codex.cjs",

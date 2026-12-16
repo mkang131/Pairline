@@ -47,3 +47,37 @@ test("interrupts even if the user types again before turn/start replies", async 
   rpc.emit("turn/completed", { threadId: "thread", turn: { status: "interrupted" } });
   assert.equal(await result, undefined);
 });
+
+test("accepts the final structured reply in the completed turn when no item event was sent", async () => {
+  const rpc = new Transport();
+  const result = runTurn(rpc, "thread", "example", undefined, new AbortController().signal);
+  rpc.replyToStart({ turn: { id: "turn" } });
+  rpc.emit("turn/completed", {
+    threadId: "thread",
+    turn: {
+      status: "completed",
+      items: [
+        { type: "agentMessage", text: '{"edit":null}', phase: "final_answer" },
+        { type: "agentMessage", text: "commentary", phase: "commentary" },
+      ],
+    },
+  });
+  assert.equal(await result, '{"edit":null}');
+});
+
+test("a failed turn rejects and releases its subscription", async () => {
+  const rpc = new Transport();
+  const result = runTurn(rpc, "thread", "example", undefined, new AbortController().signal);
+  rpc.replyToStart({ turn: { id: "turn" } });
+  rpc.emit("turn/completed", { threadId: "thread", turn: { status: "failed" } });
+  await assert.rejects(result, /Codex/);
+  assert.equal(rpc.listener, undefined);
+});
+
+test("does not start an already cancelled turn", async () => {
+  const rpc = new Transport();
+  const abort = new AbortController();
+  abort.abort();
+  assert.equal(await runTurn(rpc, "thread", "example", undefined, abort.signal), undefined);
+  assert.deepEqual(rpc.requests, []);
+});

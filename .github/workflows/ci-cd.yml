@@ -35,8 +35,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
           $version = node -p "require('./package.json').version"
           if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag and package.json version must match.' }
-      - name: Unit tests
-        run: npm test
+      - name: Unit tests and coverage
+        run: npm run test:coverage
       - name: Set up VS Code
         shell: pwsh
         env:
