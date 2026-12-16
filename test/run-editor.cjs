@@ -30,7 +30,7 @@ const child = spawn(executable, [
   "--disable-extensions", "--new-window", "--skip-welcome", "--skip-release-notes", "--disable-gpu",
   "--user-data-dir", data, "--extensions-dir", join(run, "extensions"),
   `--extensionDevelopmentPath=${extension}`, `--extensionTestsPath=${resolve("test/editor-smoke.cjs")}`,
-], { stdio: "inherit", windowsHide: true, env: environment });
+], { cwd: run, stdio: "inherit", windowsHide: true, env: environment });
 
 const timeout = setTimeout(() => {
   console.error("Extension Development Host не завершил проверку вовремя.");

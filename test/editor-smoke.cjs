@@ -69,7 +69,20 @@ exports.run = async () => {
     suggestions.dismiss();
     assert.equal(suggestions.hasProposal(), false);
     assert.equal(document.getText(), before);
-    console.log("Pairline editor smoke: отмена, предпросмотр, черновик, применение и undo проверены.");
+
+    suggestions.suggest();
+    await eventually(() => requests.length === 4, "Новый запрос должен запуститься после отклонения");
+    requests[3].resolve(parsePatch(proposal, requests[3].snapshot));
+    await eventually(() => suggestions.hasProposal(), "Должно быть предложение для проверки устаревшего черновика");
+    await suggestions.editDraft();
+    const externalEdit = new vscode.WorkspaceEdit();
+    externalEdit.insert(document.uri, new vscode.Position(0, 0), "// independent edit\n");
+    assert.equal(await vscode.workspace.applyEdit(externalEdit), true);
+    await eventually(() => !suggestions.hasProposal(), "Изменение исходника при открытом черновике отменяет предложение");
+    await suggestions.accept();
+    assert.equal(document.getText(), "// independent edit\n" + before);
+    assert.equal(requests.length, 4, "Изменение неактивного документа не запрашивает предложение");
+    console.log("Pairline editor smoke: отмена, diff, черновик, применение, undo и защита от устаревших правок проверены.");
   } finally {
     suggestions.dispose();
     provider.dispose();
