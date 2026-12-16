@@ -3,6 +3,7 @@ export interface Snapshot {
   version: number;
   language: string;
   offset: number;
+  firstLine: number;
   text: string;
   eol: "\n" | "\r\n";
   cursor: number | null;
@@ -11,8 +12,8 @@ export interface Snapshot {
 
 export interface RecentChange {
   fileLine: number;
-  removed: string | null;
-  inserted: string;
+  removedLength: number;
+  insertedLength: number;
 }
 
 export interface Patch {
@@ -65,17 +66,24 @@ export function makeInput(snapshot: Snapshot, revision?: Revision): string {
   const excerpt = snapshot.text.split(/\r\n|\n|\r/).map((line, index) => `${index + 1} | ${line}`);
   const leftOfCursor = snapshot.cursor === null ? null : snapshot.text.slice(0, snapshot.cursor);
   const cursorLines = leftOfCursor?.split(/\r\n|\n|\r/);
-  return JSON.stringify({
+  const input = JSON.stringify({
     language: snapshot.language,
     excerpt,
     cursor: cursorLines && { line: cursorLines.length, column: cursorLines.at(-1)!.length + 1 },
-    recentChanges: snapshot.recentChanges,
+    recentChanges: snapshot.recentChanges.flatMap(({ fileLine, removedLength, insertedLength }) => {
+      const line = fileLine - snapshot.firstLine + 1;
+      return line >= 1 && line <= excerpt.length ? [{ line, removedLength, insertedLength }] : [];
+    }),
     revision: revision && {
       before: revision.before,
       proposedText: revision.after,
       instruction: revision.instruction,
     },
   });
+  if (Buffer.byteLength(input, "utf8") > 24000) {
+    throw new Error("Фрагмент или черновик слишком большой для запроса Pairline.");
+  }
+  return input;
 }
 
 export function parsePatch(message: string, snapshot: Snapshot): Patch | undefined {

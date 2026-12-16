@@ -1,13 +1,15 @@
 import * as vscode from "vscode";
 import { join } from "node:path";
 import { CodexClient, SignInRequired } from "./codex/client";
+import { hasConsent, localFolder, setConsent } from "./context/scope";
 import { Preview, registerPreview } from "./edits/preview";
+import { LimitsIndicator } from "./status/rateLimits";
 import { Suggestions, type State } from "./suggestions/controller";
 
 const labels: Record<State, { text: string; detail: string }> = {
   idle: { text: "$(sparkle) Pairline", detail: "Действия Pairline" },
   generating: { text: "$(sync~spin) Pairline", detail: "Codex готовит правку" },
-  proposal: { text: "$(sparkle) Pairline · Tab", detail: "Tab принимает правку. Нажмите для просмотра и редактирования." },
+  proposal: { text: "$(sparkle) Pairline · Правка", detail: "Нажмите для просмотра или редактирования предложения." },
   draft: { text: "$(edit) Pairline · Черновик", detail: "Нажмите, чтобы применить черновик к исходному файлу." },
   signIn: { text: "$(sign-in) Pairline · Войти", detail: "Войдите через ChatGPT, чтобы получать предложения Codex." },
   error: { text: "$(warning) Pairline", detail: "Не удалось получить предложение Codex." },
@@ -19,12 +21,17 @@ export function activate(context: vscode.ExtensionContext): void {
   const status = vscode.window.createStatusBarItem("pairline", vscode.StatusBarAlignment.Right, 90);
   const log = vscode.window.createOutputChannel("Pairline", { log: true });
   const preview = new Preview();
+  let limits: LimitsIndicator;
   const client = new CodexClient({
     cwd: join(context.globalStorageUri.fsPath, "codex"),
     version: String(context.extension.packageJSON.version),
     executablePath: () => configuration().get("codexPath", "").trim(),
     model: () => configuration().get("model", "").trim(),
+    trace: message => log.debug(message),
+    onRateLimits: event => limits.updateFromServer(event),
+    onAccountChanged: () => { void limits.refresh(true); },
   });
+  limits = new LimitsIndicator(client);
 
   let connection: "unknown" | "signedIn" | "signIn" = "unknown";
   let currentState: State = "idle";
@@ -38,10 +45,11 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const suggestions = new Suggestions(preview, {
-    enabled,
+    automatic: document => enabled() && hasConsent(context.workspaceState, localFolder(document)),
     delay: () => Math.min(3000, Math.max(150, configuration().get("debounceMs", 450))),
-    generate: (snapshot, signal, revision) => client.suggest(snapshot, signal, revision),
+    generate: (snapshot, signal, revision, interactive) => client.suggest(snapshot, signal, revision, interactive),
     state: showState,
+    trace: message => log.debug(message),
   });
 
   const signIn = async () => {
@@ -53,6 +61,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }));
     connection = "signedIn";
     if (currentState === "idle" || currentState === "signIn") showState("idle");
+    void limits.refresh(true);
     void vscode.window.setStatusBarMessage("Pairline · Codex подключён", 4000);
   };
 
@@ -63,6 +72,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     connection = await client.isSignedIn() ? "signedIn" : "signIn";
     if (currentState === "idle" || currentState === "signIn") showState("idle");
+    void limits.refresh(true);
     if (interactive && connection === "signIn") {
       const action = await vscode.window.showInformationMessage(labels.signIn.detail, "Войти через ChatGPT");
       if (action) await signIn();
@@ -86,10 +96,24 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   });
 
+  const activeFolder = () => localFolder(vscode.window.activeTextEditor?.document);
+  const toggleFolder = async () => {
+    const folder = activeFolder();
+    if (!folder || !vscode.workspace.isTrusted) {
+      void vscode.window.showInformationMessage("Откройте файл в доверенной локальной папке проекта.");
+      return;
+    }
+    const allow = !hasConsent(context.workspaceState, folder);
+    await setConsent(context.workspaceState, folder, allow);
+    suggestions.dismiss();
+    void vscode.window.setStatusBarMessage(`Pairline · Автоподсказки для «${folder.name}» ${allow ? "разрешены" : "отключены"}`, 4000);
+  };
+
   context.subscriptions.push(
-    status, log, preview, registerPreview(preview), suggestions, client,
+    status, log, preview, registerPreview(preview), suggestions, limits, client,
     command("suggest", () => suggestions.suggest()),
     command("accept", () => suggestions.accept()),
+    command("acceptInline", () => suggestions.acceptInline()),
     command("dismiss", () => suggestions.dismiss()),
     command("diff", () => suggestions.showDiff()),
     command("edit", () => suggestions.editDraft()),
@@ -97,6 +121,8 @@ export function activate(context: vscode.ExtensionContext): void {
     command("signIn", signIn),
     command("checkConnection", () => checkConnection(true)),
     command("toggle", () => configuration().update("enabled", !enabled(), vscode.ConfigurationTarget.Global)),
+    command("toggleFolder", toggleFolder),
+    command("refreshLimits", () => limits.refresh(true)),
     command("selectModel", async () => {
       const models = await client.models();
       const selected = await vscode.window.showQuickPick([
@@ -111,6 +137,12 @@ export function activate(context: vscode.ExtensionContext): void {
         { label: "Войти через ChatGPT", command: "signIn" },
         { label: "Проверить подключение", command: "checkConnection" },
         { label: "Выбрать модель Codex", command: "selectModel" },
+        { label: "Обновить лимиты Codex", command: "refreshLimits" },
+        {
+          label: hasConsent(context.workspaceState, activeFolder()) ? "Отключить автоподсказки для этой папки" : "Разрешить автоподсказки для этой папки",
+          description: !hasConsent(context.workspaceState, activeFolder()) ? "Фрагменты буфера будут отправляться в Codex" : undefined,
+          command: "toggleFolder",
+        },
         { label: enabled() ? "Приостановить автоматические подсказки" : "Включить автоматические подсказки", command: "toggle" },
       ];
       if (suggestions.hasProposal()) {
@@ -130,15 +162,18 @@ export function activate(context: vscode.ExtensionContext): void {
       if (event.affectsConfiguration("pairline.codexPath")) {
         client.dispose();
         connection = "unknown";
+        void checkConnection(false).catch(error => showState("error", error instanceof Error ? error.message : "Codex недоступен."));
       }
       suggestions.dismiss();
     }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => suggestions.dismiss()),
   );
 
   showState("idle");
   status.command = "pairline.actions";
   status.show();
-  if (enabled()) void checkConnection(false).catch(error => {
+  void checkConnection(false).catch(error => {
     if (currentState === "idle") showState("error", error instanceof Error ? error.message : "Codex недоступен.");
+    void limits.refresh();
   });
 }

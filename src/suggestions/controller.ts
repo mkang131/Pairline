@@ -1,20 +1,24 @@
 import * as vscode from "vscode";
 import { SignInRequired } from "../codex/client";
 import { EditorContext } from "../context/editorContext";
-import { patchRange, Preview, type Proposal } from "../edits/preview";
+import { canSend } from "../context/scope";
+import { needsFullPreview, patchRange, Preview, type Proposal } from "../edits/preview";
 import { normalizeEol, type Patch, type Revision, type Snapshot } from "./patch";
 
 export type State = "idle" | "generating" | "proposal" | "draft" | "signIn" | "error";
 
 interface Options {
-  enabled: () => boolean;
+  automatic: (document: vscode.TextDocument) => boolean;
   delay: () => number;
-  generate: (snapshot: Snapshot, signal: AbortSignal, revision?: Revision) => Promise<Patch | undefined>;
+  generate: (snapshot: Snapshot, signal: AbortSignal, revision: Revision | undefined, interactive: boolean) => Promise<Patch | undefined>;
   state: (state: State, detail?: string) => void;
+  trace: (message: string) => void;
 }
 
 interface Work {
   editor: vscode.TextEditor;
+  caret: number;
+  requestedAt: number;
   snapshot: Snapshot;
   interactive: boolean;
   revision?: Revision;
@@ -22,6 +26,7 @@ interface Work {
 
 interface CurrentProposal extends Proposal {
   editor: vscode.TextEditor;
+  caret: number;
   draft?: vscode.TextDocument;
 }
 
@@ -31,7 +36,7 @@ export class Suggestions implements vscode.Disposable {
   private readonly subscriptions: vscode.Disposable[];
   private proposal: CurrentProposal | undefined;
   private pending: Work | undefined;
-  private running: AbortController | undefined;
+  private running: { abort: AbortController; work: Work } | undefined;
   private timer: NodeJS.Timeout | undefined;
   private applying: { uri: string; patch: Patch } | undefined;
   private disposed = false;
@@ -40,10 +45,10 @@ export class Suggestions implements vscode.Disposable {
     this.subscriptions = [
       vscode.workspace.onDidChangeTextDocument(event => this.documentChanged(event)),
       vscode.window.onDidChangeActiveTextEditor(editor => this.editorChanged(editor)),
+      vscode.window.onDidChangeTextEditorSelection(event => this.selectionChanged(event)),
+      vscode.window.onDidChangeTextEditorVisibleRanges(event => this.refreshPreview(event.textEditor)),
       vscode.workspace.onDidCloseTextDocument(document => this.documentClosed(document)),
     ];
-    const active = vscode.window.activeTextEditor;
-    this.context.reset(active && canSuggest(active) ? active : undefined);
   }
 
   hasProposal(): boolean {
@@ -58,20 +63,36 @@ export class Suggestions implements vscode.Disposable {
     }
     this.cancelWork();
     this.clearProposal();
-    this.enqueue({ editor, snapshot: this.context.capture(editor, false), interactive: true });
+    this.enqueue({ editor, caret: caretOffset(editor), requestedAt: Date.now(), snapshot: this.context.capture(editor, false), interactive: true });
+  }
+
+  async acceptInline(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    const proposal = this.proposal;
+    if (!editor || !proposal || !this.canShow(editor, proposal)) {
+      this.preview.hide();
+      await vscode.commands.executeCommand("tab");
+      return;
+    }
+    await this.accept();
   }
 
   async accept(): Promise<void> {
     const proposal = this.activeProposal();
     if (!proposal || this.applying) return;
-    const after = this.replacement(proposal);
+    const patch = proposal.patch;
+    const active = vscode.window.activeTextEditor?.document;
+    if (needsFullPreview(patch) && !(active && (active === proposal.draft || this.preview.showsCurrentDiff(active)))) {
+      await this.showDiff();
+      return;
+    }
     this.cancelWork();
-    this.applying = { uri: proposal.snapshot.uri, patch: { ...proposal.patch, after } };
+    this.applying = { uri: proposal.snapshot.uri, patch };
     try {
       const editor = await this.showSource(proposal);
-      if (!editor || this.proposal !== proposal) return;
-      const range = patchRange(editor.document, proposal.patch);
-      const applied = await editor.edit(builder => builder.replace(range, after), {
+      if (!editor || this.proposal !== proposal || proposal.patch !== patch) return;
+      const range = patchRange(editor.document, patch);
+      const applied = await editor.edit(builder => builder.replace(range, patch.after), {
         undoStopBefore: true, undoStopAfter: true,
       });
       if (this.proposal === proposal) this.clearProposal();
@@ -88,7 +109,7 @@ export class Suggestions implements vscode.Disposable {
 
   async showDiff(): Promise<void> {
     const proposal = this.activeProposal();
-    if (proposal) await this.preview.showDiff(proposal.editor.document, proposal, this.replacement(proposal));
+    if (proposal) await this.preview.showDiff(proposal.editor.document, proposal);
   }
 
   async editDraft(): Promise<void> {
@@ -119,9 +140,11 @@ export class Suggestions implements vscode.Disposable {
     this.cancelWork();
     this.enqueue({
       editor,
+      caret: caretOffset(editor),
+      requestedAt: Date.now(),
       snapshot: proposal.snapshot,
       interactive: true,
-      revision: { ...proposal.patch, after: this.replacement(proposal), instruction: instruction.trim().slice(0, 1000) },
+      revision: { ...proposal.patch, instruction: instruction.trim().slice(0, 1000) },
     });
   }
 
@@ -136,7 +159,12 @@ export class Suggestions implements vscode.Disposable {
     if (!contentChanges.length) return;
     if (document === this.proposal?.draft) {
       this.cancelWork();
-      this.preview.updateDiff(this.proposal, this.replacement(this.proposal));
+      this.proposal.patch = {
+        ...this.proposal.patch,
+        after: normalizeEol(document.getText(), this.proposal.snapshot.eol),
+      };
+      this.preview.updateDiff(this.proposal);
+      this.refreshPreview(vscode.window.activeTextEditor);
       this.options.state("draft");
       return;
     }
@@ -148,16 +176,18 @@ export class Suggestions implements vscode.Disposable {
 
     this.cancelWork();
     if (event.reason || this.isApplying(uri, contentChanges)) {
-      this.context.reset(editor);
+      this.context.reset();
       return;
     }
+    if (!this.options.automatic(document)) return;
     this.context.record(event);
-    if (!this.options.enabled()) return;
 
+    const requestedAt = Date.now();
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      if (vscode.window.activeTextEditor !== editor || !this.options.enabled()) return;
-      this.enqueue({ editor, snapshot: this.context.capture(editor, true), interactive: false });
+      if (vscode.window.activeTextEditor !== editor || !canSuggest(editor) || !this.options.automatic(document)) return;
+      const snapshot = this.context.capture(editor, true);
+      if (snapshot.cursor !== null) this.enqueue({ editor, caret: caretOffset(editor), requestedAt, snapshot, interactive: false });
     }, this.options.delay());
   }
 
@@ -168,7 +198,7 @@ export class Suggestions implements vscode.Disposable {
       return;
     }
     if (proposal && this.isCurrent(proposal.snapshot, editor.document)) {
-      this.preview.render(editor, proposal);
+      this.refreshPreview(editor);
       this.options.state("proposal");
       return;
     }
@@ -179,12 +209,39 @@ export class Suggestions implements vscode.Disposable {
     }
 
     this.dismiss();
-    this.context.reset(canSuggest(editor) ? editor : undefined);
+    this.context.reset();
   }
 
   private documentClosed(document: vscode.TextDocument): void {
-    if (document === this.proposal?.editor.document) this.dismiss();
-    if (this.proposal && document === this.proposal.draft) this.proposal.draft = undefined;
+    if (document === this.proposal?.editor.document || document === this.proposal?.draft) this.dismiss();
+  }
+
+  private selectionChanged({ textEditor, kind }: vscode.TextEditorSelectionChangeEvent): void {
+    if (textEditor !== vscode.window.activeTextEditor) return;
+    if (kind === vscode.TextEditorSelectionChangeKind.Mouse) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.running?.work.editor === textEditor && !this.workIsCurrent(this.running.work)) this.running.abort.abort();
+    this.refreshPreview(textEditor);
+  }
+
+  private refreshPreview(editor?: vscode.TextEditor): boolean {
+    if (editor !== vscode.window.activeTextEditor) return false;
+    const proposal = this.proposal;
+    if (editor && proposal && this.canShow(editor, proposal)) {
+      this.preview.render(editor, proposal);
+      return true;
+    }
+    this.preview.hide();
+    return false;
+  }
+
+  private canShow(editor: vscode.TextEditor, proposal: CurrentProposal): boolean {
+    if (!canSuggest(editor) || !editor.selection.isEmpty || !this.isCurrent(proposal.snapshot, editor.document)) return false;
+    const range = patchRange(editor.document, proposal.patch);
+    return (caretOffset(editor) === proposal.caret || range.contains(editor.selection.active))
+      && editor.visibleRanges.some(visible => visible.contains(range) && visible.contains(editor.selection.active));
   }
 
   private activeProposal(): CurrentProposal | undefined {
@@ -201,10 +258,6 @@ export class Suggestions implements vscode.Disposable {
     });
     return this.isCurrent(proposal.snapshot, editor.document)
       && editor.document.getText(patchRange(editor.document, proposal.patch)) === proposal.patch.before ? editor : undefined;
-  }
-
-  private replacement(proposal: CurrentProposal): string {
-    return normalizeEol(proposal.draft?.getText() ?? proposal.patch.after, proposal.snapshot.eol);
   }
 
   private isCurrent(snapshot: Snapshot, document: vscode.TextDocument): boolean {
@@ -230,16 +283,18 @@ export class Suggestions implements vscode.Disposable {
     this.pending = undefined;
     if (!this.workIsCurrent(work)) return;
     const run = new AbortController();
-    this.running = run;
+    this.running = { abort: run, work };
     this.options.state("generating");
 
     try {
-      const patch = await this.options.generate(work.snapshot, run.signal, work.revision);
+      const patch = await this.options.generate(work.snapshot, run.signal, work.revision, work.interactive);
       if (run.signal.aborted || !this.workIsCurrent(work)) return;
       if (patch) {
         this.preview.clearDiff();
-        this.proposal = { editor: work.editor, snapshot: work.snapshot, patch };
-        this.preview.render(work.editor, this.proposal);
+        this.proposal = { editor: work.editor, snapshot: work.snapshot, patch, caret: work.caret };
+        if (this.refreshPreview(work.editor)) {
+          this.options.trace(`Подсказка в редакторе · ${Date.now() - work.requestedAt} мс`);
+        }
         this.options.state("proposal");
       } else {
         this.options.state(this.proposal ? "proposal" : "idle");
@@ -258,20 +313,26 @@ export class Suggestions implements vscode.Disposable {
       }
     } finally {
       this.running = undefined;
+      if (run.signal.aborted && !this.pending && this.timer === undefined) {
+        const draft = this.proposal?.draft;
+        this.options.state(draft && draft === vscode.window.activeTextEditor?.document ? "draft" : this.proposal ? "proposal" : "idle");
+      }
       void this.drain();
     }
   }
 
   private workIsCurrent(work: Work): boolean {
     return !this.disposed && work.editor === vscode.window.activeTextEditor
-      && this.isCurrent(work.snapshot, work.editor.document);
+      && canSuggest(work.editor) && caretOffset(work.editor) === work.caret
+      && this.isCurrent(work.snapshot, work.editor.document)
+      && (work.interactive || this.options.automatic(work.editor.document));
   }
 
   private cancelWork(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.pending = undefined;
-    this.running?.abort();
+    this.running?.abort.abort();
   }
 
   private clearProposal(): void {
@@ -283,9 +344,9 @@ export class Suggestions implements vscode.Disposable {
 }
 
 function canSuggest(editor: vscode.TextEditor): boolean {
-  const { uri, fileName } = editor.document;
-  const name = fileName.split(/[\\/]/).at(-1) ?? "";
-  const sensitive = /^\.env(?:\.|$)|\.(?:pem|pfx|p12|key)$/i.test(name);
-  return vscode.workspace.isTrusted && editor.selections.length === 1 && !sensitive
-    && (uri.scheme === "file" || uri.scheme === "untitled");
+  return editor.selections.length === 1 && canSend(editor.document);
+}
+
+function caretOffset(editor: vscode.TextEditor): number {
+  return editor.document.offsetAt(editor.selection.active);
 }

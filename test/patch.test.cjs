@@ -3,7 +3,7 @@ const test = require("node:test");
 const { makeInput, parsePatch } = require("../dist/suggestions/patch");
 
 const excerpt = (text, eol = "\n") => ({
-  text, eol, uri: "file:///private/project.ts", version: 3, offset: 100,
+  text, eol, uri: "file:///private/project.ts", version: 3, offset: 100, firstLine: 30,
   language: "typescript", cursor: 9, recentChanges: [],
 });
 const edit = (startLine, endLine, replacement) => JSON.stringify({ edit: { startLine, endLine, replacement } });
@@ -62,4 +62,21 @@ test("a revision sends the visible draft and the new instruction within the same
   }));
   assert.equal(input.cursor, undefined);
   assert.deepEqual(input.revision, { before: "first", proposedText: "second", instruction: "keep the casing" });
+});
+
+test("recent edits transmit only coordinates and lengths in excerpt coordinates", () => {
+  const input = JSON.parse(makeInput({
+    ...excerpt("first\nsecond"),
+    recentChanges: [
+      { fileLine: 29, removedLength: 4, insertedLength: 0 },
+      { fileLine: 31, removedLength: 0, insertedLength: 2, removed: "discarded text", inserted: "old paste" },
+    ],
+  }));
+  assert.deepEqual(input.recentChanges, [{ line: 2, removedLength: 0, insertedLength: 2 }]);
+});
+
+test("rejects an oversized draft before building the Codex request", () => {
+  assert.throws(() => makeInput(excerpt("first"), {
+    start: 100, end: 105, before: "first", after: "я".repeat(13000), instruction: "shorten",
+  }), /слишком большой/);
 });

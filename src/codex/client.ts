@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { findCodex } from "./executable";
+import { readRateLimits, type RateLimitWindow } from "./rateLimits";
 import { RpcConnection } from "./rpc";
 import { runTurn } from "./turn";
 import { makeInput, parsePatch, suggestionInstructions } from "../suggestions/patch";
@@ -24,8 +25,9 @@ interface ModelPage {
 
 interface Session {
   rpc: RpcConnection;
+  account?: { expires: number; pending: Promise<boolean> };
   models?: Promise<Model[]>;
-  mcpOverrides?: Record<string, { enabled: false }>;
+  mcpOverrides?: Promise<Record<string, { enabled: false }>>;
 }
 
 interface Options {
@@ -33,6 +35,9 @@ interface Options {
   version: string;
   executablePath: () => string;
   model: () => string;
+  onRateLimits?: (notification: unknown) => void;
+  onAccountChanged?: () => void;
+  trace?: (message: string) => void;
 }
 
 export class SignInRequired extends Error {
@@ -66,15 +71,19 @@ export class CodexClient {
   constructor(private readonly options: Options) {}
 
   async isSignedIn(): Promise<boolean> {
-    const session = await this.connect();
-    const account = await session.rpc.request<Account>("account/read", { refreshToken: false });
-    return account.account?.type === "chatgpt";
+    return this.readAccount(await this.connect());
   }
 
   async models(): Promise<Model[]> {
     const session = await this.connect();
-    if (!await this.isSignedIn()) throw new SignInRequired();
+    if (!await this.readAccount(session)) throw new SignInRequired();
     return this.getModels(session);
+  }
+
+  async rateLimits(): Promise<RateLimitWindow[]> {
+    const session = await this.connect();
+    if (!await this.readAccount(session)) throw new SignInRequired();
+    return readRateLimits(await session.rpc.request("account/rateLimits/read")) ?? [];
   }
 
   signIn(openUrl: (url: string) => PromiseLike<boolean>): Promise<void> {
@@ -83,40 +92,54 @@ export class CodexClient {
     return this.login;
   }
 
-  async suggest(snapshot: Snapshot, signal: AbortSignal, revision?: Revision): Promise<Patch | undefined> {
-    const session = await this.connect();
-    if (signal.aborted) return undefined;
-    if (!await this.isSignedIn()) throw new SignInRequired();
-
-    const [models, mcpOverrides] = await Promise.all([this.getModels(session), this.getMcpOverrides(session)]);
-    if (signal.aborted) return undefined;
-    const configuredModel = this.options.model();
-    const model = configuredModel ? models.find(entry => entry.model === configuredModel) : models.find(entry => entry.isDefault);
-    if (configuredModel && !model) throw new Error("Выбранная модель недоступна. Выберите другую модель Codex в Pairline.");
-    const effort = ["none", "minimal", "low"].find(value => model?.supportedReasoningEfforts.some(entry => entry.reasoningEffort === value));
-
-    const { thread } = await session.rpc.request<{ thread: { id: string } }>("thread/start", {
-      cwd: this.options.cwd,
-      model: model?.model,
-      modelProvider: "openai",
-      approvalPolicy: "never",
-      sandbox: "read-only",
-      ephemeral: true,
-      developerInstructions: suggestionInstructions,
-      config: { mcp_servers: mcpOverrides },
-    });
+  async suggest(snapshot: Snapshot, cancellation: AbortSignal, revision?: Revision, interactive = false): Promise<Patch | undefined> {
+    const started = Date.now();
+    const deadline = AbortSignal.timeout(interactive || revision ? 24000 : 12000);
+    const signal = AbortSignal.any([cancellation, deadline]);
+    let outcome = "ошибка";
     try {
-      if (signal.aborted) return undefined;
-      const text = await runTurn(session.rpc, thread.id, makeInput(snapshot, revision), effort, signal);
-      return text === undefined || signal.aborted ? undefined : parsePatch(text, snapshot);
+      signal.throwIfAborted();
+      const input = makeInput(snapshot, revision);
+      const session = await waitFor(this.connect(), signal);
+      if (!await waitFor(this.readAccount(session), signal)) throw new SignInRequired();
+      const [models, mcpOverrides] = await waitFor(Promise.all([this.getModels(session), this.getMcpOverrides(session)]), signal);
+      signal.throwIfAborted();
+
+      const configuredModel = this.options.model();
+      const model = configuredModel ? models.find(entry => entry.model === configuredModel) : models.find(entry => entry.isDefault);
+      if (configuredModel && !model) throw new Error("Выбранная модель недоступна. Выберите другую модель Codex в Pairline.");
+      const effort = ["none", "minimal", "low"].find(value => model?.supportedReasoningEfforts.some(entry => entry.reasoningEffort === value));
+
+      const threadId = await this.startThread(session, model, mcpOverrides, signal);
+      try {
+        signal.throwIfAborted();
+        const text = await runTurn(session.rpc, threadId, input, effort, signal);
+        signal.throwIfAborted();
+        const patch = text === undefined ? undefined : parsePatch(text, snapshot);
+        outcome = patch ? "предложение" : "без правки";
+        return patch;
+      } finally {
+        this.unsubscribeThread(session.rpc, threadId);
+      }
+    } catch (error) {
+      if (cancellation.aborted) {
+        outcome = "отмена";
+        return undefined;
+      }
+      if (deadline.aborted) {
+        outcome = "тайм-аут";
+        throw new Error("Codex не успел подготовить предложение.");
+      }
+      throw error;
     } finally {
-      void session.rpc.request("thread/unsubscribe", { threadId: thread.id }, 2000).catch(() => {});
+      this.options.trace?.(`Запрос Codex · ${outcome} · ${Date.now() - started} мс`);
     }
   }
 
   dispose(): void {
     const connection = this.connection;
     this.connection = undefined;
+    this.options.onRateLimits?.(undefined);
     void connection?.then(session => session.rpc.close(), () => {});
   }
 
@@ -125,10 +148,23 @@ export class CodexClient {
     const connection = this.openConnection();
     this.connection = connection;
     const invalidate = () => {
-      if (this.connection === connection) this.connection = undefined;
+      if (this.connection === connection) {
+        this.connection = undefined;
+        this.options.onRateLimits?.(undefined);
+      }
     };
     void connection.then(session => {
-      session.rpc.subscribe(() => {}, invalidate);
+      session.rpc.subscribe(event => {
+        if (this.connection !== connection) return;
+        if (event.method === "account/updated") {
+          session.account = undefined;
+          session.models = undefined;
+          this.options.onRateLimits?.(undefined);
+          this.options.onAccountChanged?.();
+        } else if (event.method === "account/rateLimits/updated") {
+          this.options.onRateLimits?.(event.params);
+        }
+      }, invalidate);
     }, invalidate);
     return connection;
   }
@@ -147,6 +183,48 @@ export class CodexClient {
       rpc.close();
       throw error;
     }
+  }
+
+  private readAccount(session: Session): Promise<boolean> {
+    if (session.account && session.account.expires > Date.now()) return session.account.pending;
+    const pending = session.rpc.request<Account>("account/read", { refreshToken: false }).then(
+      account => account.account?.type === "chatgpt",
+      error => {
+        if (session.account?.pending === pending) session.account = undefined;
+        throw error;
+      },
+    );
+    session.account = { pending, expires: Date.now() + 30000 };
+    return pending;
+  }
+
+  private async startThread(
+    session: Session, model: Model | undefined, mcpOverrides: Record<string, { enabled: false }>, signal: AbortSignal,
+  ): Promise<string> {
+    const pending = session.rpc.request<{ thread?: { id?: string } }>("thread/start", {
+      cwd: this.options.cwd,
+      model: model?.model,
+      modelProvider: "openai",
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      ephemeral: true,
+      developerInstructions: suggestionInstructions,
+      config: { mcp_servers: mcpOverrides },
+    }).then(response => {
+      const id = response?.thread?.id;
+      if (!id) throw new Error("Codex не вернул идентификатор сессии.");
+      return id;
+    });
+    try {
+      return await waitFor(pending, signal);
+    } catch (error) {
+      if (signal.aborted) void pending.then(id => this.unsubscribeThread(session.rpc, id), () => {});
+      throw error;
+    }
+  }
+
+  private unsubscribeThread(rpc: RpcConnection, threadId: string): void {
+    void rpc.request("thread/unsubscribe", { threadId }, 2000).catch(() => {});
   }
 
   private getModels(session: Session): Promise<Model[]> {
@@ -168,18 +246,21 @@ export class CodexClient {
     return models;
   }
 
-  private async getMcpOverrides(session: Session): Promise<Record<string, { enabled: false }>> {
-    if (session.mcpOverrides) return session.mcpOverrides;
-    const { config } = await session.rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>(
+  private getMcpOverrides(session: Session): Promise<Record<string, { enabled: false }>> {
+    session.mcpOverrides ??= session.rpc.request<{ config: { mcp_servers?: Record<string, unknown> } }>(
       "config/read", { includeLayers: false, cwd: this.options.cwd },
-    );
-    session.mcpOverrides = Object.fromEntries(Object.keys(config.mcp_servers ?? {}).map(name => [name, { enabled: false }]));
+    ).then(({ config }) => Object.fromEntries(Object.keys(config.mcp_servers ?? {}).map(name => [name, { enabled: false as const }]))).catch(error => {
+      session.mcpOverrides = undefined;
+      throw error;
+    });
     return session.mcpOverrides;
   }
 
   private async openLogin(openUrl: (url: string) => PromiseLike<boolean>): Promise<void> {
-    const { rpc } = await this.connect();
-    if (await this.isSignedIn()) return;
+    const session = await this.connect();
+    const { rpc } = session;
+    session.account = undefined;
+    if (await this.readAccount(session)) return;
     const login = await rpc.request<{ type: string; loginId: string; authUrl: string }>(
       "account/login/start", { type: "chatgpt" },
     );
@@ -206,5 +287,22 @@ export class CodexClient {
         if (!opened) throw new Error("Не удалось открыть браузер. Можно войти командой codex login.");
       }).catch(finish);
     });
+    session.account = undefined;
+    this.options.onAccountChanged?.();
   }
+}
+
+function waitFor<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+    void pending.then(value => {
+      signal.removeEventListener("abort", cancel);
+      resolve(value);
+    }, error => {
+      signal.removeEventListener("abort", cancel);
+      reject(error);
+    });
+  });
 }
