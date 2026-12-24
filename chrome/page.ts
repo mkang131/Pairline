@@ -1,4 +1,4 @@
-import { maxProblem, taskPath, type Edit } from "./protocol";
+import { isContestTask, maxProblem, type Edit } from "./protocol";
 
 export interface State {
   root: HTMLElement;
@@ -13,7 +13,7 @@ export interface State {
 
 const editorSelector = ".monaco-editor, .cm-editor, .ace_editor, .CodeMirror";
 export const inputSelector = editorSelector + ", textarea, [contenteditable=true], [contenteditable=plaintext-only], [contenteditable='']";
-const contest = location.origin === "https://new.contest.yandex.ru" && taskPath.test(location.pathname);
+const contest = isContestTask(location.href);
 
 function hidden(element: HTMLElement): boolean {
   if (element.hidden) return true;

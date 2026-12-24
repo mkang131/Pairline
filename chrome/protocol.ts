@@ -1,7 +1,14 @@
 export const hostName = "com.pairline.codex";
 export const maxProblem = 8000;
 export const maxCode = 4200;
-export const taskPath = /^\/contests\/\d+\/problems\/?$/;
+const taskPath = /^\/contests\/\d+\/problems\/?$/;
+
+export function isContestTask(url?: string): boolean {
+  if (!url) return false;
+  const page = new URL(url);
+  return page.origin === "https://new.contest.yandex.ru" && taskPath.test(page.pathname)
+    && !!page.searchParams.get("id");
+}
 
 export interface Request {
   id: number;
