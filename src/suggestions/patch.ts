@@ -2,6 +2,7 @@ export interface Snapshot {
   uri: string;
   version: number;
   language: string;
+  problem?: string;
   offset: number;
   firstLine: number;
   text: string;
@@ -68,6 +69,7 @@ export function makeInput(snapshot: Snapshot, revision?: Revision): string {
   const cursorLines = leftOfCursor?.split(/\r\n|\n|\r/);
   const input = JSON.stringify({
     language: snapshot.language,
+    problem: snapshot.problem,
     excerpt,
     cursor: cursorLines && { line: cursorLines.length, column: cursorLines.at(-1)!.length + 1 },
     recentChanges: snapshot.recentChanges.flatMap(({ fileLine, removedLength, insertedLength }) => {

@@ -2,6 +2,7 @@ node_modules/
 dist/
 .pairline-build/
 *.vsix
+pairline-chrome.zip
 *.log
 .env
 .env.*

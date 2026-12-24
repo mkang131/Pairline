@@ -1,0 +1,116 @@
+import { maxProblem, taskPath, type Edit } from "./protocol";
+
+export interface State {
+  root: HTMLElement;
+  input: HTMLElement;
+  text: string;
+  cursor: number;
+  language: string;
+  x: number;
+  y: number;
+  mode: "monaco" | "insert" | "textarea";
+}
+
+const editorSelector = ".monaco-editor, .cm-editor, .ace_editor";
+export const inputSelector = editorSelector + ", textarea";
+
+function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
+  let result: T | undefined;
+  const receive = (event: Event) => { result = (event as CustomEvent<T>).detail; };
+  root.addEventListener("pairline:result", receive);
+  try {
+    root.dispatchEvent(new CustomEvent("pairline:editor", { detail }));
+  } finally {
+    root.removeEventListener("pairline:result", receive);
+  }
+  return result;
+}
+
+export function read(input: HTMLElement): State | undefined {
+  if (!taskPath.test(location.pathname) || !input.isConnected) return;
+  const root = input.closest<HTMLElement>(editorSelector) ?? input.closest("textarea");
+  if (!root || root.closest("form[role=search]")) return;
+  const bounds = root.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  if (root.matches(".monaco-editor")) {
+    const result = queryEditor<Omit<State, "mode" | "input" | "root">>(root, {});
+    if (result) return { root, input, mode: "monaco", ...result };
+  }
+  if (root instanceof HTMLTextAreaElement) {
+    if (root.disabled || root.readOnly || root.selectionStart !== root.selectionEnd) return;
+    if (document.querySelector(editorSelector) || !root.closest("main, [role=main], form")) return;
+    return {
+      root, input, text: root.value, cursor: root.selectionStart, language: language(),
+      x: bounds.left + 12, y: bounds.top + 34, mode: "textarea",
+    };
+  }
+  return visibleCode(root, input);
+}
+
+// Bundled editors may expose only the rendered lines. In that case only insert at the caret.
+function visibleCode(root: HTMLElement, input: HTMLElement): State | undefined {
+  const caret = root.querySelector<HTMLElement>(".cursor, .cm-cursor, .ace_cursor");
+  const lines = [...root.querySelectorAll<HTMLElement>(".view-line, .cm-line, .ace_line")];
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && root.contains(selection.anchorNode)) return;
+  if (root.querySelector(".selected-text, .cm-selectionBackground, .ace_selection")) return;
+  if (root.querySelectorAll(".cursor, .cm-cursor, .ace_cursor").length > 1) return;
+  const point = caret?.getBoundingClientRect() ?? (selection?.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : undefined);
+  if (!point || !point.height) return;
+  const index = lines.findIndex(line => {
+    const bounds = line.getBoundingClientRect();
+    return point.top + point.height / 2 >= bounds.top && point.top + point.height / 2 < bounds.bottom;
+  });
+  const line = lines[index];
+  if (!line) return;
+  const range = document.createRange();
+  range.selectNodeContents(line);
+  const hit = document.caretRangeFromPoint(point.left + 1, point.top + point.height / 2);
+  if (hit && line.contains(hit.startContainer)) range.setEnd(hit.startContainer, hit.startOffset);
+  else if (line.textContent && point.left < range.getBoundingClientRect().right - 2) return;
+  const text = lines.map(item => (item.textContent ?? "").replaceAll("\u00a0", " "));
+  const cursor = text.slice(0, index).reduce((sum, item) => sum + item.length + 1, 0) + range.toString().length;
+  return { root, input, text: text.join("\n"), cursor, language: language(), x: point.left, y: point.bottom, mode: "insert" };
+}
+
+function language(): string {
+  return /python/i.test(document.title) ? "python" : "code";
+}
+
+export function problem(root: HTMLElement): string | undefined {
+  const headings = document.querySelectorAll<HTMLElement>("h1,h2,h3,h4,[role=heading],p,div,span,strong,b");
+  for (const heading of headings) {
+    if (heading.childElementCount > 2 || !/^формат ввода\s*:?$/i.test(heading.textContent?.trim() ?? "")) continue;
+    if (!heading.getClientRects().length || root.contains(heading)) continue;
+    let panel = heading.parentElement;
+    while (panel && !panel.contains(root) && !panel.querySelector(inputSelector)) {
+      const text = panel.innerText.trim();
+      if (/формат вывода/i.test(text) && text.length > 50) {
+        let outer = panel.parentElement;
+        while (outer && !outer.contains(root) && !outer.querySelector(inputSelector)) {
+          if (/решения|отправить/i.test(outer.innerText.slice(0, 100))) break;
+          panel = outer;
+          outer = outer.parentElement;
+        }
+        const body = panel.innerText.trim();
+        return body.length <= maxProblem ? body : body.slice(0, 5000) + "\n…\n" + body.slice(-2997);
+      }
+      panel = panel.parentElement;
+    }
+  }
+}
+
+export function apply(state: State, edit: Edit): boolean {
+  const { root, input, mode, text, cursor } = state;
+  if (mode === "monaco") return queryEditor<boolean>(root, { edit, expected: text, cursor }) === true;
+  if (document.activeElement !== input && !root.contains(document.activeElement)) return false;
+  if (root instanceof HTMLTextAreaElement) {
+    root.setSelectionRange(edit.start, edit.end);
+    return document.execCommand("insertText", false, edit.after);
+  }
+  if (edit.start !== cursor || edit.end !== cursor || !edit.after) return false;
+  // Editors with a private model handle paste as one undoable change. The system clipboard is untouched.
+  const data = new DataTransfer();
+  data.setData("text/plain", edit.after);
+  return !input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
+}

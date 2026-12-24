@@ -27,6 +27,8 @@
   },
   "scripts": {
     "build": "tsc -p .",
+    "build:chrome": "tsc -p chrome && node chrome/build.cjs",
+    "test:chrome": "npm run build:chrome && node --test test/chrome/*.test.cjs",
     "watch": "tsc -p . --watch",
     "test": "npm run build && node --test test/*.test.cjs",
     "test:coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=dist/codex/rpc.js --test-coverage-include=dist/codex/turn.js --test-coverage-include=dist/codex/rateLimits.js --test-coverage-include=dist/suggestions/patch.js --test-coverage-lines=85 --test-coverage-branches=70 test/*.test.cjs",
@@ -140,7 +142,9 @@
         },
         "pairline.excludedPaths": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "default": [],
           "scope": "application",
           "description": "Дополнительные шаблоны путей, содержимое которых Pairline исключает из запросов. Используйте шаблоны VS Code, например **/local-config.json."
@@ -169,9 +173,13 @@
     }
   },
   "devDependencies": {
+    "@types/chrome": "0.1.36",
     "@types/node": "22.20.8",
     "@types/vscode": "1.100.0",
     "@vscode/vsce": "4.1.1",
+    "esbuild": "0.27.3",
+    "monaco-editor": "0.55.1",
+    "playwright": "1.58.2",
     "typescript": "5.9.3"
   }
 }
