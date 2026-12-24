@@ -26,7 +26,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     case "config/read": return reply({ config: { mcp_servers: {} } });
     case "thread/start": {
       const threadId = `thread-${++threads}`;
-      log(method, { threadId });
+      log(method, { threadId, instructions: params.developerInstructions });
       // The first allocation outlives its caller, exercising late unsubscribe.
       if (threads === 1) return setTimeout(() => reply({ thread: { id: threadId } }), 1100);
       return reply({ thread: { id: threadId } });

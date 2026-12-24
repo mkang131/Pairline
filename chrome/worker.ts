@@ -19,7 +19,14 @@ async function toggle(tab: chrome.tabs.Tab): Promise<void> {
       return;
     }
     if (!/^https?:\/\//.test(tab.url ?? "")) throw new Error("Unsupported page");
-    const target = { tabId, allFrames: true };
+    // Choose a single document even if the page embeds several editable frames.
+    const frames = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => document.hasFocus() && document.activeElement?.tagName !== "IFRAME",
+    });
+    const frame = frames.find(item => item.result) ?? frames.find(item => item.frameId === 0);
+    if (!frame) throw new Error("No accessible editor frame");
+    const target = { tabId, documentIds: [frame.documentId] };
     await chrome.scripting.executeScript({ target, files: ["editor.js"], world: "MAIN" });
     await chrome.scripting.executeScript({ target, files: ["content.js"] });
     await chrome.action.setBadgeBackgroundColor({ tabId, color: "#156e54" });
@@ -52,7 +59,12 @@ chrome.runtime.onConnect.addListener(port => {
       active = 0;
       return;
     }
-    if (!validRequest(message)) return;
+    if (!validRequest(message)) {
+      if (Number.isSafeInteger(message?.id)) {
+        port.postMessage({ id: message.id, error: "Pairline не смог обработать параметры редактора." });
+      }
+      return;
+    }
     active = message.id;
     if (!host) {
       host = chrome.runtime.connectNative(hostName);

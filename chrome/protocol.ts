@@ -9,6 +9,7 @@ export interface Request {
   code: string;
   cursor: number;
   language: string;
+  insertOnly?: boolean;
 }
 
 export interface Edit {
@@ -26,10 +27,11 @@ export interface Response {
 
 export function validRequest(value: unknown): value is Request {
   if (!value || typeof value !== "object") return false;
-  const { id, problem, code, cursor, language } = value as Request;
+  const { id, problem, code, cursor, language, insertOnly } = value as Request;
   return Number.isSafeInteger(id) && id > 0
     && (problem === undefined || (typeof problem === "string" && problem.trim().length > 0 && problem.length <= maxProblem))
     && typeof code === "string" && code.length <= maxCode
     && Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= code.length
-    && typeof language === "string" && /^[a-zA-Z0-9#+. -]{1,40}$/.test(language);
+    && (insertOnly === undefined || typeof insertOnly === "boolean")
+    && typeof language === "string" && /^[a-zA-Z0-9_#+. -]{1,40}$/.test(language);
 }

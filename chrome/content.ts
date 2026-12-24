@@ -1,4 +1,4 @@
-import { apply, inputSelector, problem, read, type State } from "./page";
+import { apply, editorRoot, problem, read, type State } from "./page";
 import { maxCode, type Edit, type Response } from "./protocol";
 
 interface Pending {
@@ -8,6 +8,7 @@ interface Pending {
   problem?: string;
   offset: number;
   edit?: Edit;
+  copyOnly?: boolean;
 }
 
 const panel = document.createElement("div");
@@ -47,6 +48,8 @@ let pending: Pending | undefined;
 let sequence = 0;
 let applying = false;
 let composing = false;
+let selectedEditor: HTMLElement | null = null;
+let lastText: string | undefined;
 const listeners = new AbortController();
 const capture = { capture: true, signal: listeners.signal };
 
@@ -57,7 +60,14 @@ function hide(): void {
   draft.hidden = true;
   preview.hidden = true;
   actions.hidden = true;
+  accept.hidden = false;
   panel.style.display = "none";
+}
+
+function notice(state: State, message: string): void {
+  hide();
+  show(state, message);
+  timer = window.setTimeout(hide, 5000);
 }
 
 function show(state: State, message: string): void {
@@ -81,23 +91,31 @@ function current(request: Pending): boolean {
 
 function receive(response: Response): void {
   const request = pending;
-  if (!request || response.id !== request.id) return;
+  if (!request || response.id !== request.id || request.edit) return;
+  clearTimeout(timer);
   if (!current(request) || !request.state.root.contains(document.activeElement)) return hide();
   const { edit, error } = response;
-  if (error) {
-    hide();
-    show(request.state, error);
-    timer = window.setTimeout(hide, 5000);
-    return;
-  }
-  if (!edit || typeof edit.after !== "string" || edit.after.length > 3000
+  if (error) return notice(request.state, error);
+  if (!edit) return notice(request.state, "Codex не предложил продолжение.");
+  if (typeof edit.after !== "string" || edit.after.length > 3000
     || !Number.isInteger(edit.start) || !Number.isInteger(edit.end)
-    || edit.start < 0 || edit.end < edit.start || edit.end > request.state.text.length - request.offset) return hide();
+    || edit.start < 0 || edit.end < edit.start || edit.end > request.state.text.length - request.offset) {
+    return notice(request.state, "Некорректный диапазон правки.");
+  }
   const start = edit.start + request.offset;
   const end = edit.end + request.offset;
-  if (request.state.text.slice(start, end) !== edit.before
-    || (request.state.mode === "insert" && (start !== request.state.cursor || end !== start))) return hide();
+  if (request.state.text.slice(start, end) !== edit.before) return hide();
   request.edit = { ...edit, start, end };
+  request.copyOnly = request.state.mode === "insert" && (start !== request.state.cursor || end !== start || !edit.after);
+  if (request.copyOnly) {
+    draft.value = edit.after;
+    draft.hidden = false;
+    actions.hidden = false;
+    accept.hidden = true;
+    editButton.hidden = true;
+    show(request.state, "Редактор поддерживает только вставку. Скопируйте замену из черновика вручную.");
+    return;
+  }
   preview.querySelector("del")!.textContent = edit.before;
   preview.querySelector("span")!.textContent = edit.after;
   preview.hidden = false;
@@ -109,13 +127,18 @@ function receive(response: Response): void {
 
 function request(input: HTMLElement): void {
   const state = read(input);
-  if (!state || !state.root.contains(document.activeElement)) return;
+  if (!state || state.root !== selectedEditor || !state.root.contains(document.activeElement)) return;
+  if (lastText === state.text) return;
+  lastText = state.text;
   const task = problem(state.root);
   const offset = Math.max(0, Math.min(state.cursor - maxCode / 2, state.text.length - maxCode));
   const code = state.text.slice(offset, offset + maxCode);
   const id = ++sequence;
   pending = { id, page: location.href, problem: task, state, offset };
   show(state, "Pairline · Codex…");
+  timer = window.setTimeout(() => {
+    if (pending?.id === id && !pending.edit) notice(state, "Время ожидания истекло. Повторите запрос.");
+  }, 15000);
   if (!port) {
     port = chrome.runtime.connect({ name: "pairline" });
     port.onMessage.addListener(receive);
@@ -124,21 +147,28 @@ function request(input: HTMLElement): void {
       if (pending && !pending.edit) receive({ id: pending.id, error: "Обновите страницу для подключения Pairline." });
     });
   }
-  port.postMessage({ id, code, cursor: state.cursor - offset, problem: task, language: state.language });
+  port.postMessage({
+    id, code, cursor: state.cursor - offset, problem: task, language: state.language, insertOnly: state.mode === "insert",
+  });
 }
 
 function changed(event: Event): void {
   if (!event.isTrusted || composing || applying || !(event.target instanceof HTMLElement) || event.target === panel) return;
   const input = event.target;
-  if (!input.closest(inputSelector)) return;
+  const root = editorRoot(input);
+  if (!root || (selectedEditor && root !== selectedEditor)) return;
+  selectedEditor = root;
   hide();
-  if (event instanceof InputEvent && ["historyUndo", "historyRedo"].includes(event.inputType)) return;
+  if (event instanceof InputEvent && ["historyUndo", "historyRedo"].includes(event.inputType)) {
+    lastText = read(input)?.text;
+    return;
+  }
   timer = window.setTimeout(() => request(input), 550);
 }
 
 async function commit(): Promise<void> {
   const request = pending;
-  if (!request?.edit || applying) return;
+  if (!request?.edit || request.copyOnly || applying) return;
   const edit = { ...request.edit, after: draft.hidden ? request.edit.after : draft.value };
   hide();
   applying = true;
@@ -147,9 +177,9 @@ async function commit(): Promise<void> {
     // A private editor can restore its rendered caret on the next frame after the draft loses focus.
     if (request.state.mode === "insert") await new Promise(resolve => requestAnimationFrame(resolve));
     if (!listeners.signal.aborted && request.state.root.contains(document.activeElement) && current(request) && !apply(request.state, edit)) {
-      show(request.state, "Не удалось вставить правку.");
-      timer = window.setTimeout(hide, 3000);
+      notice(request.state, "Не удалось вставить правку.");
     }
+    lastText = read(request.state.input)?.text;
   } finally {
     applying = false;
   }
@@ -195,12 +225,19 @@ window.addEventListener("keydown", event => {
 }, capture);
 window.addEventListener("input", changed, capture);
 window.addEventListener("keyup", event => {
+  if (event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
   if (event.key.length === 1 || ["Backspace", "Delete", "Enter"].includes(event.key)) changed(event);
   else if (pending && draft.hidden && !current(pending)) hide();
 }, capture);
 window.addEventListener("compositionstart", () => { composing = true; hide(); }, capture);
 window.addEventListener("compositionend", event => { composing = false; changed(event); }, capture);
-window.addEventListener("pointerdown", event => { if (event.target !== panel) hide(); }, capture);
+window.addEventListener("pointerdown", event => {
+  if (event.target === panel) return;
+  hide();
+  if (event.isTrusted && !selectedEditor && event.target instanceof HTMLElement) {
+    selectedEditor = editorRoot(event.target);
+  }
+}, capture);
 window.addEventListener("blur", hide, { signal: listeners.signal });
 window.addEventListener("popstate", hide, capture);
 document.addEventListener("visibilitychange", () => { if (document.hidden) hide(); }, capture);
@@ -220,4 +257,7 @@ function onMessage(message: { type?: string }): void {
 chrome.runtime.onMessage.addListener(onMessage);
 window.addEventListener("pagehide", disable, capture);
 const focused = document.activeElement;
-if (document.hasFocus() && focused instanceof HTMLElement && read(focused)?.text) request(focused);
+if (focused instanceof HTMLElement) {
+  selectedEditor = editorRoot(focused);
+  if (selectedEditor && document.hasFocus() && read(focused)?.text) request(focused);
+}

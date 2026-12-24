@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient, SignInRequired } from "../src/codex/client";
 import { isRecord } from "../src/suggestions/patch";
+import { browserSnapshot } from "./context";
 import { validRequest, type Request, type Response } from "./protocol";
 
 declare const PAIRLINE_VERSION: string;
@@ -35,16 +36,14 @@ async function main(): Promise<void> {
   let active: { id: number; controller: AbortController } | undefined;
 
   async function suggest(request: Request, signal: AbortSignal): Promise<void> {
-    const { id, problem, code, cursor, language } = request;
+    const { id } = request;
     try {
-      const edit = await client.suggest({
-        uri: "browser", version: id, offset: 0, firstLine: 1, eol: "\n",
-        language, problem, text: code, cursor, recentChanges: [],
-      }, signal);
+      const edit = await client.suggest(browserSnapshot(request), signal);
       if (!signal.aborted) send({ id, edit });
     } catch (error) {
       if (signal.aborted) return;
       send({ id, error: error instanceof SignInRequired ? "Войдите в Codex через ChatGPT."
+        : error instanceof Error && error.message.startsWith("Codex не успел") ? error.message
         : "Проверьте подключение к Codex и повторите ввод." });
     }
   }
@@ -66,6 +65,8 @@ async function main(): Promise<void> {
           active?.controller.abort();
           active = { id: message.id, controller: new AbortController() };
           void suggest(message, active.controller.signal);
+        } else if (isRecord(message) && typeof message.id === "number" && Number.isSafeInteger(message.id)) {
+          send({ id: message.id, error: "Pairline не смог обработать параметры редактора." });
         }
       }
     }
