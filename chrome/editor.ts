@@ -10,6 +10,7 @@ declare global {
 
 interface Query {
   edit?: Edit;
+  undoStop?: boolean;
   expected?: string;
   cursor?: number;
   language?: string;
@@ -31,8 +32,13 @@ function queryEditor(event: Event): void {
   const instance = window.monaco?.editor.getEditors?.().find(item => item.getDomNode() === root);
   if (!instance) return;
   const model = instance.getModel();
+  if (!model || model.isDisposed()) return;
+  if (query.undoStop) {
+    if (model.id === query.modelId) instance.pushUndoStop();
+    return;
+  }
   const selection = instance.getSelection();
-  if (!model || model.isDisposed() || !selection?.isEmpty() || instance.getSelections()?.length !== 1) return;
+  if (!selection?.isEmpty() || instance.getSelections()?.length !== 1) return;
   const cursor = model.getOffsetAt(selection.getPosition());
   const text = model.getValue();
   if (query.edit) {
@@ -41,13 +47,7 @@ function queryEditor(event: Event): void {
       && model.getVersionId() === query.modelVersion && apply(instance, model, query.edit));
     return;
   }
-  const position = instance.getScrolledVisiblePosition(selection.getPosition());
-  if (!position) return;
-  const bounds = root.getBoundingClientRect();
-  respond({
-    text, cursor, language: model.getLanguageId(), modelId: model.id, modelVersion: model.getVersionId(),
-    x: bounds.left + position.left, y: bounds.top + position.top + position.height,
-  });
+  respond({ text, cursor, language: model.getLanguageId(), modelId: model.id, modelVersion: model.getVersionId() });
 }
 
 function apply(instance: editor.ICodeEditor, model: editor.ITextModel, edit: Edit): boolean {
@@ -55,11 +55,8 @@ function apply(instance: editor.ICodeEditor, model: editor.ITextModel, edit: Edi
   if (model.getValue().slice(start, end) !== before || start < 0 || end < start || end > model.getValueLength()) return false;
   const from = model.getPositionAt(start);
   const to = model.getPositionAt(end);
-  instance.pushUndoStop();
-  const applied = instance.executeEdits("pairline", [{
+  return instance.executeEdits("pairline", [{
     range: { startLineNumber: from.lineNumber, startColumn: from.column, endLineNumber: to.lineNumber, endColumn: to.column },
     text: after, forceMoveMarkers: true,
   }]);
-  instance.pushUndoStop();
-  return applied;
 }

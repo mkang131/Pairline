@@ -1,17 +1,12 @@
 import { hostName, validModel, validRequest, type ModelListResponse, type Request } from "./protocol";
 
 const toggling = new Set<number>();
-const off = "Pairline · Включить подсказки на этой вкладке";
+const off = "Pairline · Включить автодополнение на этой вкладке";
 
-async function setStatus(tabId: number, text: string, title: string): Promise<void> {
-  await chrome.action.setBadgeText({ tabId, text });
-  await chrome.action.setTitle({ tabId, title });
-}
-
-// Chrome can clear the badge while the same document is still running its content script.
+// The content script owns the session, even when Chrome resets the toolbar title.
 async function stop(tabId: number): Promise<boolean> {
   const stopped = await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => false);
-  await setStatus(tabId, "", off);
+  await chrome.action.setTitle({ tabId, title: off });
   return stopped === true;
 }
 
@@ -32,11 +27,10 @@ async function toggle(tab: chrome.tabs.Tab): Promise<void> {
     const target = { tabId, documentIds: [frame.documentId] };
     await chrome.scripting.executeScript({ target, files: ["editor.js"], world: "MAIN" });
     await chrome.scripting.executeScript({ target, files: ["content.js"] });
-    await chrome.action.setBadgeBackgroundColor({ tabId, color: "#156e54" });
-    await setStatus(tabId, "ON", "Pairline · Выключить подсказки на этой вкладке");
+    await chrome.action.setTitle({ tabId, title: "Pairline · Выключить автодополнение на этой вкладке" });
   } catch {
     await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => {});
-    await setStatus(tabId, "!", "Pairline · Chrome не разрешает доступ к этой странице").catch(() => {});
+    await chrome.action.setTitle({ tabId, title: "Pairline · Chrome не разрешает доступ к этой странице" }).catch(() => {});
   } finally {
     toggling.delete(tabId);
   }
@@ -50,7 +44,7 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 chrome.runtime.onMessage.addListener((message, sender) => {
   const tabId = sender.tab?.id;
   if (message?.type !== "editorDetached" || sender.id !== chrome.runtime.id || tabId === undefined) return;
-  void setStatus(tabId, "", "Pairline · Редактор изменился. Включите подсказки заново.").catch(() => {});
+  void chrome.action.setTitle({ tabId, title: "Pairline · Редактор изменился. Включите автодополнение заново." }).catch(() => {});
 });
 
 // Only the extension's options page may request the account's model catalog.
