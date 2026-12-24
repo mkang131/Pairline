@@ -4,6 +4,7 @@ import type { Edit } from "./protocol";
 declare global {
   interface Window {
     monaco?: typeof import("monaco-editor");
+    pairlineEditorAttached?: boolean;
   }
 }
 
@@ -14,7 +15,12 @@ interface Query {
 }
 
 // Only the page world can access a Monaco instance. This bridge has no extension privileges.
-document.addEventListener("pairline:editor", event => {
+if (!window.pairlineEditorAttached) {
+  window.pairlineEditorAttached = true;
+  document.addEventListener("pairline:editor", queryEditor, true);
+}
+
+function queryEditor(event: Event): void {
   const root = event.target;
   const query = (event as CustomEvent<Query>).detail;
   if (!(root instanceof HTMLElement) || !root.matches(".monaco-editor") || !query) return;
@@ -37,7 +43,7 @@ document.addEventListener("pairline:editor", event => {
     text, cursor, language: model.getLanguageId(),
     x: bounds.left + position.left, y: bounds.top + position.top + position.height,
   });
-}, true);
+}
 
 function apply(instance: editor.ICodeEditor, model: editor.ITextModel, edit: Edit): boolean {
   const { start, end, before, after } = edit;

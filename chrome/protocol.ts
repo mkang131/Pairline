@@ -5,7 +5,7 @@ export const taskPath = /^\/contests\/\d+\/problems\/?$/;
 
 export interface Request {
   id: number;
-  problem: string;
+  problem?: string;
   code: string;
   cursor: number;
   language: string;
@@ -28,7 +28,7 @@ export function validRequest(value: unknown): value is Request {
   if (!value || typeof value !== "object") return false;
   const { id, problem, code, cursor, language } = value as Request;
   return Number.isSafeInteger(id) && id > 0
-    && typeof problem === "string" && problem.trim().length > 0 && problem.length <= maxProblem
+    && (problem === undefined || (typeof problem === "string" && problem.trim().length > 0 && problem.length <= maxProblem))
     && typeof code === "string" && code.length <= maxCode
     && Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= code.length
     && typeof language === "string" && /^[a-zA-Z0-9#+. -]{1,40}$/.test(language);

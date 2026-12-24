@@ -45,11 +45,15 @@ test("native host validates, cancels and forwards the task to Codex", { timeout:
   assert.equal(reply.readUInt32LE(), reply.length - 4);
   assert.equal(result.id, 3);
   assert.equal(result.edit.after, "Math.min(\n    value, limit)");
+  child.stdin.write(frame({ ...request, id: 4, problem: undefined }));
+  const [plainReply] = await once(child.stdout, "data");
+  assert.equal(JSON.parse(plainReply.subarray(4).toString()).id, 4);
   child.stdin.end();
   assert.equal((await once(child, "exit"))[0], 0);
   const turns = readFileSync(events, "utf8").trim().split("\n").map(line => JSON.parse(line))
     .filter(event => event.method === "turn/start");
-  assert.equal(turns.length, 1);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1].input.problem, undefined);
   assert.equal(turns[0].input.problem, request.problem);
   assert.equal(turns[0].input.url, undefined);
   assert.equal(turns[0].input.cursor.column, 16);

@@ -1,11 +1,11 @@
 import { apply, inputSelector, problem, read, type State } from "./page";
-import { maxCode, taskPath, type Edit, type Response } from "./protocol";
+import { maxCode, type Edit, type Response } from "./protocol";
 
 interface Pending {
   id: number;
   page: string;
   state: State;
-  problem: string;
+  problem?: string;
   offset: number;
   edit?: Edit;
 }
@@ -47,6 +47,8 @@ let pending: Pending | undefined;
 let sequence = 0;
 let applying = false;
 let composing = false;
+const listeners = new AbortController();
+const capture = { capture: true, signal: listeners.signal };
 
 function hide(): void {
   clearTimeout(timer);
@@ -109,7 +111,6 @@ function request(input: HTMLElement): void {
   const state = read(input);
   if (!state || !state.root.contains(document.activeElement)) return;
   const task = problem(state.root);
-  if (!task) return;
   const offset = Math.max(0, Math.min(state.cursor - maxCode / 2, state.text.length - maxCode));
   const code = state.text.slice(offset, offset + maxCode);
   const id = ++sequence;
@@ -145,7 +146,7 @@ async function commit(): Promise<void> {
     request.state.input.focus({ preventScroll: true });
     // A private editor can restore its rendered caret on the next frame after the draft loses focus.
     if (request.state.mode === "insert") await new Promise(resolve => requestAnimationFrame(resolve));
-    if (request.state.root.contains(document.activeElement) && current(request) && !apply(request.state, edit)) {
+    if (!listeners.signal.aborted && request.state.root.contains(document.activeElement) && current(request) && !apply(request.state, edit)) {
       show(request.state, "Не удалось вставить правку.");
       timer = window.setTimeout(hide, 3000);
     }
@@ -191,18 +192,32 @@ window.addEventListener("keydown", event => {
     event.stopImmediatePropagation();
     commit();
   }
-}, true);
-window.addEventListener("input", changed, true);
+}, capture);
+window.addEventListener("input", changed, capture);
 window.addEventListener("keyup", event => {
   if (event.key.length === 1 || ["Backspace", "Delete", "Enter"].includes(event.key)) changed(event);
   else if (pending && draft.hidden && !current(pending)) hide();
-}, true);
-window.addEventListener("compositionstart", () => { composing = true; hide(); }, true);
-window.addEventListener("compositionend", event => { composing = false; changed(event); }, true);
-window.addEventListener("pointerdown", event => { if (event.target !== panel) hide(); }, true);
-window.addEventListener("pagehide", hide);
-window.addEventListener("blur", hide);
-window.addEventListener("popstate", hide);
-document.addEventListener("visibilitychange", () => { if (document.hidden) hide(); });
+}, capture);
+window.addEventListener("compositionstart", () => { composing = true; hide(); }, capture);
+window.addEventListener("compositionend", event => { composing = false; changed(event); }, capture);
+window.addEventListener("pointerdown", event => { if (event.target !== panel) hide(); }, capture);
+window.addEventListener("blur", hide, { signal: listeners.signal });
+window.addEventListener("popstate", hide, capture);
+document.addEventListener("visibilitychange", () => { if (document.hidden) hide(); }, capture);
 
-if (!taskPath.test(location.pathname)) hide();
+function disable(): void {
+  listeners.abort();
+  hide();
+  panel.remove();
+  port?.disconnect();
+  chrome.runtime.onMessage.removeListener(onMessage);
+}
+
+function onMessage(message: { type?: string }): void {
+  if (message.type === "disable") disable();
+}
+
+chrome.runtime.onMessage.addListener(onMessage);
+window.addEventListener("pagehide", disable, capture);
+const focused = document.activeElement;
+if (document.hasFocus() && focused instanceof HTMLElement && read(focused)?.text) request(focused);

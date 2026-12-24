@@ -38,7 +38,7 @@ async function main(): Promise<void> {
     const { id, problem, code, cursor, language } = request;
     try {
       const edit = await client.suggest({
-        uri: "contest", version: id, offset: 0, firstLine: 1, eol: "\n",
+        uri: "browser", version: id, offset: 0, firstLine: 1, eol: "\n",
         language, problem, text: code, cursor, recentChanges: [],
       }, signal);
       if (!signal.aborted) send({ id, edit });
