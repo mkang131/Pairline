@@ -56,6 +56,19 @@ let lastContext: string | undefined;
 const debounceMs = 1001;
 const listeners = new AbortController();
 const capture = { capture: true, signal: listeners.signal };
+const activatedPage = location.href;
+const observer = new MutationObserver(() => {
+  if (selectedEditor && !selectedEditor.isConnected) {
+    disable();
+    void chrome.runtime.sendMessage({ type: "editorDetached" }).catch(() => {});
+  }
+});
+
+function selectEditor(root: HTMLElement): void {
+  if (selectedEditor) return;
+  selectedEditor = root;
+  observer.observe(document, { childList: true, subtree: true });
+}
 
 function hide(): void {
   clearTimeout(timer);
@@ -135,17 +148,18 @@ function receive(response: Response): void {
   show(request.state, "");
 }
 
-function contextKey(state?: State): string | undefined {
-  return state && JSON.stringify([state.text, state.language, state.mode, state.modelId]);
+function contextKey(state?: State, task = state && problem(state.root)): string | undefined {
+  return state && JSON.stringify([location.href, task, state.text, state.cursor, state.language, state.mode, state.modelId]);
 }
 
 function request(input: HTMLElement): void {
+  if (location.href !== activatedPage || listeners.signal.aborted) return;
   const state = read(input);
   if (!state || state.root !== selectedEditor || !state.root.contains(document.activeElement)) return;
-  const key = contextKey(state);
+  const task = problem(state.root);
+  const key = contextKey(state, task);
   if (lastContext === key) return;
   lastContext = key;
-  const task = problem(state.root);
   const offset = Math.max(0, Math.min(state.cursor - maxCode / 2, state.text.length - maxCode));
   const code = state.text.slice(offset, offset + maxCode);
   const id = ++sequence;
@@ -172,7 +186,7 @@ function changed(event: Event): void {
   const input = event.target;
   const root = editorRoot(input);
   if (!root || (selectedEditor && root !== selectedEditor)) return;
-  selectedEditor = root;
+  selectEditor(root);
   hide();
   if (event instanceof InputEvent && ["historyUndo", "historyRedo"].includes(event.inputType)) {
     lastContext = contextKey(read(input));
@@ -266,7 +280,8 @@ window.addEventListener("pointerdown", event => {
   if (event.target === panel) return;
   hide();
   if (event.isTrusted && !selectedEditor && event.target instanceof HTMLElement) {
-    selectedEditor = editorRoot(event.target);
+    const root = editorRoot(event.target);
+    if (root) selectEditor(root);
   }
 }, capture);
 window.addEventListener("blur", hide, { signal: listeners.signal });
@@ -274,21 +289,28 @@ window.addEventListener("popstate", hide, capture);
 document.addEventListener("visibilitychange", () => { if (document.hidden) hide(); }, capture);
 
 function disable(): void {
+  if (listeners.signal.aborted) return;
   listeners.abort();
+  observer.disconnect();
   hide();
   panel.remove();
   port?.disconnect();
   chrome.runtime.onMessage.removeListener(onMessage);
 }
 
-function onMessage(message: { type?: string }): void {
-  if (message.type === "disable") disable();
+function onMessage(message: { type?: string }, _sender: chrome.runtime.MessageSender, respond: (stopped: boolean) => void): void {
+  if (message.type !== "disable") return;
+  disable();
+  respond(true);
 }
 
 chrome.runtime.onMessage.addListener(onMessage);
 window.addEventListener("pagehide", disable, capture);
 const focused = document.activeElement;
 if (focused instanceof HTMLElement) {
-  selectedEditor = editorRoot(focused);
-  if (selectedEditor && document.hasFocus() && read(focused)?.text) request(focused);
+  const root = editorRoot(focused);
+  if (root) {
+    selectEditor(root);
+    if (document.hasFocus() && read(focused)?.text) request(focused);
+  }
 }

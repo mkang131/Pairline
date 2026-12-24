@@ -41,7 +41,7 @@ function mockNative() {
   };
 }
 
-test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t => {
+async function openBrowser(t) {
   const folder = mkdtempSync(resolve(".pairline-build/chrome-test-"));
   const extension = join(folder, "extension");
   cpSync(resolve(".pairline-build/chrome/extension"), extension, { recursive: true });
@@ -80,6 +80,10 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   const preview = page.locator("pre span");
   const draft = page.getByLabel("Правка Pairline");
   const requests = () => worker.evaluate(() => globalThis.requests);
+  const badge = () => worker.evaluate(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return chrome.action.getBadgeText({ tabId: tab.id });
+  });
   const toggle = () => worker.evaluate(async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     await globalThis.clickAction(tab);
@@ -89,6 +93,64 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
     await page.keyboard.type(code);
     await preview.waitFor();
   };
+  return { browser, page, worker, errors, preview, draft, requests, badge, toggle, type };
+}
+
+test("Navigation and editor replacement stop the old session", { timeout: 35000 }, async t => {
+  const { page, preview, requests, badge, toggle, type, errors } = await openBrowser(t);
+  const sent = async () => (await requests()).filter(item => item.id);
+  await page.goto(pageUrl);
+  await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
+  const field = page.locator("#input");
+  await field.focus();
+  assert.equal(await toggle(), "ON");
+  await type("my_var =");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    history.pushState({}, "", "?id=2");
+    document.querySelector("article p").textContent = "Введите число";
+    document.querySelector("#input").value = "";
+  });
+  await page.keyboard.type("my_var =");
+  await page.waitForTimeout(1200);
+  assert.equal(await badge(), "");
+  assert.equal((await sent()).length, 1, "The inactive tab must not send requests");
+  assert.equal(await toggle(), "ON");
+  await preview.waitFor();
+  const next = await sent();
+  assert.equal(next.length, 2);
+  assert.equal(next[1].code, next[0].code);
+  assert.match(next[1].problem, /Введите число/);
+  await type("x");
+  assert.equal((await sent()).length, 3, "Only one listener may send a request");
+  assert.equal(await page.locator("pre span:visible").count(), 1);
+
+  // Some task sites reuse the URL and replace only the displayed problem.
+  await page.evaluate(() => {
+    document.querySelector("article p").textContent = "Введите строку";
+    document.querySelector("#input").value = "";
+  });
+  await type("my_var =x");
+  assert.match((await sent()).at(-1).problem, /Введите строку/);
+  await page.keyboard.type("slow");
+  await page.getByText("Pairline · Codex…").waitFor();
+  const pending = (await sent()).at(-1);
+  await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
+  await field.focus();
+  await page.keyboard.type("new editor");
+  await page.waitForTimeout(1200);
+  assert.equal(await badge(), "");
+  assert.ok((await requests()).some(item => item.cancel === pending.id));
+  assert.ok(!(await sent()).some(item => item.code === "new editor"));
+  assert.equal(await preview.isVisible(), false);
+  assert.equal(await toggle(), "ON");
+  await preview.waitFor();
+  assert.equal((await sent()).at(-1).code, "new editor");
+  assert.deepEqual(errors, []);
+});
+
+test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t => {
+  const { browser, page, worker, errors, preview, draft, requests, badge, toggle, type } = await openBrowser(t);
   await page.goto(pageUrl);
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
   const field = page.locator("#input");
@@ -225,7 +287,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
         instance.focus();
       });
       // Monaco can recreate its editor DOM when the model changes; explicitly select it again.
-      assert.equal(await toggle(), "");
+      if (await badge() === "ON") assert.equal(await toggle(), "");
       assert.equal(await toggle(), "ON");
       await type("native");
       await page.evaluate(() => instance.trigger("keyboard", "editor.action.triggerSuggest", {}));
