@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $folder = Join-Path $PSScriptRoot 'host'
-$node = (Get-Command node.exe -CommandType Application).Source
+$node = (Get-Command node.exe -CommandType Application -TotalCount 1).Source
 if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 22) {
     throw 'Pairline requires Node.js 22 or later.'
 }
