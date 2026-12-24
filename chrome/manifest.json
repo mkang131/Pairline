@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Pairline",
   "description": "Подсказки Codex в веб-редакторах. Включите на текущей вкладке кнопкой или горячей клавишей.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzBmU+IAqZ1D1tUEGwycKSFRKPZjPJWPEAxvooYzz0hAB+MRZG+4pYtr5Lx92i2UhkfFUeSshSzDPPmM8DmtTF+WYSYfauHyWLP9lTUEiBFcZCcUzQhNPlm0zBq54qoie4h9/G2naByZAln1KNroJRi0bxhGTLPkxOq4z0BK/C5gkQw7xTb833E/JRonwLX/bAA3g9UezPaSWwbtT3KhST9FoQrFF0SCLbZwM7U/+u8i//spHjGS1MGmQm7U/nwDA2EtgVW2LDhbk7BPXmBfgj1y/x4SgnUrc1jFupbDpPzR83B1ggKeNjLpww98Aj34/aqw0M1WGmQTZ9jnDQwFEkQIDAQAB",
   "permissions": ["activeTab", "scripting", "nativeMessaging"],
   "background": { "service_worker": "worker.js" },

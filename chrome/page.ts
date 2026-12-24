@@ -15,6 +15,16 @@ const editorSelector = ".monaco-editor, .cm-editor, .ace_editor, .CodeMirror";
 export const inputSelector = editorSelector + ", textarea, [contenteditable=true], [contenteditable=plaintext-only], [contenteditable='']";
 const contest = location.origin === "https://new.contest.yandex.ru" && taskPath.test(location.pathname);
 
+export function editorRoot(input: HTMLElement): HTMLElement | null {
+  const root = input.closest<HTMLElement>(editorSelector) ?? input.closest<HTMLElement>(inputSelector);
+  if (!root || root.closest("form[role=search], [aria-disabled=true], [aria-readonly=true]")) return null;
+  if (root instanceof HTMLTextAreaElement) {
+    if (root.disabled || root.readOnly) return null;
+    if (contest && (document.querySelector(editorSelector) || !root.closest("main, [role=main], form"))) return null;
+  }
+  return root;
+}
+
 function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
   let result: T | undefined;
   const receive = (event: Event) => { result = (event as CustomEvent<T>).detail; };
@@ -29,8 +39,8 @@ function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
 
 export function read(input: HTMLElement): State | undefined {
   if (!input.isConnected) return;
-  const root = input.closest<HTMLElement>(editorSelector) ?? input.closest<HTMLElement>(inputSelector);
-  if (!root || root.closest("form[role=search], [aria-disabled=true], [aria-readonly=true]")) return;
+  const root = editorRoot(input);
+  if (!root) return;
   const bounds = root.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   if (root.matches(".monaco-editor")) {
@@ -38,8 +48,7 @@ export function read(input: HTMLElement): State | undefined {
     if (result) return { root, input, mode: "monaco", ...result };
   }
   if (root instanceof HTMLTextAreaElement) {
-    if (root.disabled || root.readOnly || root.selectionStart !== root.selectionEnd) return;
-    if (contest && (document.querySelector(editorSelector) || !root.closest("main, [role=main], form"))) return;
+    if (root.selectionStart !== root.selectionEnd) return;
     return {
       root, input, text: root.value, cursor: root.selectionStart, language: language(),
       x: bounds.left + 12, y: bounds.top + 34, mode: "textarea",
@@ -54,16 +63,53 @@ function editable(root: HTMLElement, input: HTMLElement): State | undefined {
   if (!selection?.rangeCount || !selection.isCollapsed || !root.contains(selection.anchorNode)) return;
   const range = selection.getRangeAt(0);
   const point = range.getBoundingClientRect();
-  const left = range.cloneRange();
-  left.setStart(root, 0);
-  const text = root.innerText;
-  const cursor = left.toString().length;
-  if (cursor > text.length) return;
+  const { text, cursor } = editableText(root, range);
+  if (cursor === undefined) return;
   const bounds = root.getBoundingClientRect();
   return {
     root, input, text, cursor, language: language(), mode: "insert",
     x: point.height ? point.left : bounds.left, y: point.height ? point.bottom : bounds.top + 26,
   };
+}
+
+// Map the caret while serializing the same DOM nodes, including line breaks between blocks.
+function editableText(root: HTMLElement, range: Range): { text: string; cursor?: number } {
+  let text = "";
+  let cursor: number | undefined;
+  let lineBreak = false;
+  const blockSelector = "div,p,pre,li,blockquote,h1,h2,h3,h4,h5,h6";
+  function placeholderBreak(node: Node): boolean {
+    const parent = node.parentElement;
+    return node instanceof HTMLBRElement && !!parent && parent.childNodes.length === 1
+      && (parent === root || parent.matches(blockSelector));
+  }
+  function visit(node: Node): void {
+    if (node instanceof Text) {
+      if (lineBreak) text += "\n";
+      lineBreak = false;
+      if (node === range.startContainer) cursor = text.length + range.startOffset;
+      text += node.data;
+      return;
+    }
+    if (!(node instanceof HTMLElement) || node.hidden || node.matches("script,style,[contenteditable=false]")) return;
+    if (node instanceof HTMLBRElement) {
+      if (lineBreak) text += "\n";
+      // A lone BR is the browser's placeholder for an empty editable line.
+      if (!placeholderBreak(node)) text += "\n";
+      lineBreak = false;
+      return;
+    }
+    const block = node !== root && node.matches(blockSelector);
+    if (block && text && !text.endsWith("\n")) lineBreak = true;
+    for (let index = 0; index <= node.childNodes.length; index++) {
+      if (node === range.startContainer && index === range.startOffset) cursor = text.length + Number(lineBreak);
+      const child = node.childNodes[index];
+      if (child) visit(child);
+    }
+    if (block) lineBreak = !text.endsWith("\n") || (node.firstChild !== null && placeholderBreak(node.firstChild));
+  }
+  visit(root);
+  return { text, cursor: cursor === undefined ? undefined : Math.min(cursor, text.length) };
 }
 
 // Bundled editors may expose only the rendered lines. In that case only insert at the caret.

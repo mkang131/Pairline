@@ -2,6 +2,7 @@ const { appendFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 
 const turns = new Map();
+const unresponsiveTurns = new Set();
 let threads = 0;
 let rateReads = 0;
 const send = value => process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -26,7 +27,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
     case "config/read": return reply({ config: { mcp_servers: {} } });
     case "thread/start": {
       const threadId = `thread-${++threads}`;
-      log(method, { threadId });
+      log(method, { threadId, instructions: params.developerInstructions });
       // The first allocation outlives its caller, exercising late unsubscribe.
       if (threads === 1) return setTimeout(() => reply({ thread: { id: threadId } }), 1100);
       return reply({ thread: { id: threadId } });
@@ -41,7 +42,10 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
       log(method, { threadId, input });
       reply({ turn: { id: turnId } });
       const short = input.excerpt.some(line => line.includes("// short"));
-      const delay = input.excerpt.some(line => /, lim\)/.test(line)) ? 1200 : 35;
+      const hung = input.excerpt.some(line => line.includes("slow-cancel"));
+      if (hung) unresponsiveTurns.add(threadId);
+      const delay = hung ? 60000 : input.excerpt.some(line => line.includes("slow-new")) ? 1800
+        : input.excerpt.some(line => /, lim\)/.test(line)) ? 1200 : 35;
       const timer = setTimeout(() => {
         turns.delete(threadId);
         const index = input.excerpt.findIndex(line => line.includes("return value;")) + 1;
@@ -59,6 +63,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
       turns.delete(params.threadId);
       log(method, { threadId: params.threadId });
       reply({});
+      if (unresponsiveTurns.delete(params.threadId)) return;
       notify("turn/completed", { threadId: params.threadId, turn: { id: params.turnId, status: "interrupted" } });
       return;
   }

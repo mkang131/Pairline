@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient, SignInRequired } from "../src/codex/client";
 import { isRecord } from "../src/suggestions/patch";
+import { browserSnapshot } from "./context";
 import { validRequest, type Request, type Response } from "./protocol";
 
 declare const PAIRLINE_VERSION: string;
@@ -33,18 +34,34 @@ async function main(): Promise<void> {
     version: PAIRLINE_VERSION,
   });
   let active: { id: number; controller: AbortController } | undefined;
+  let queued: Request | undefined;
+  let stopping = false;
+
+  // A cancelled turn may close its RPC connection while waiting for Codex to stop.
+  // Never start the replacement on that connection until cancellation settles.
+  async function drain(): Promise<void> {
+    if (stopping || active || !queued) return;
+    const request = queued;
+    queued = undefined;
+    const controller = new AbortController();
+    active = { id: request.id, controller };
+    try {
+      await suggest(request, controller.signal);
+    } finally {
+      active = undefined;
+      void drain();
+    }
+  }
 
   async function suggest(request: Request, signal: AbortSignal): Promise<void> {
-    const { id, problem, code, cursor, language } = request;
+    const { id } = request;
     try {
-      const edit = await client.suggest({
-        uri: "browser", version: id, offset: 0, firstLine: 1, eol: "\n",
-        language, problem, text: code, cursor, recentChanges: [],
-      }, signal);
+      const edit = await client.suggest(browserSnapshot(request), signal);
       if (!signal.aborted) send({ id, edit });
     } catch (error) {
       if (signal.aborted) return;
       send({ id, error: error instanceof SignInRequired ? "Войдите в Codex через ChatGPT."
+        : error instanceof Error && error.message.startsWith("Codex не успел") ? error.message
         : "Проверьте подключение к Codex и повторите ввод." });
     }
   }
@@ -59,17 +76,21 @@ async function main(): Promise<void> {
         if (pending.length < size + 4) break;
         const message: unknown = JSON.parse(pending.toString("utf8", 4, size + 4));
         pending = pending.subarray(size + 4);
-        if (isRecord(message) && active && message.cancel === active.id) {
-          active.controller.abort();
-          active = undefined;
+        if (isRecord(message) && typeof message.cancel === "number") {
+          if (active && message.cancel === active.id) active.controller.abort();
+          if (queued && message.cancel === queued.id) queued = undefined;
         } else if (validRequest(message)) {
           active?.controller.abort();
-          active = { id: message.id, controller: new AbortController() };
-          void suggest(message, active.controller.signal);
+          queued = message;
+          void drain();
+        } else if (isRecord(message) && typeof message.id === "number" && Number.isSafeInteger(message.id)) {
+          send({ id: message.id, error: "Pairline не смог обработать параметры редактора." });
         }
       }
     }
   } finally {
+    stopping = true;
+    queued = undefined;
     active?.controller.abort();
     client.dispose();
   }
