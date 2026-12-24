@@ -1,4 +1,4 @@
-import { apply, editorRoot, problem, read, type State } from "./page";
+import { apply, editorRoot, nativeCompletionVisible, problem, read, type State } from "./page";
 import { maxCode, type Edit, type Response } from "./protocol";
 
 interface Pending {
@@ -52,7 +52,8 @@ let sequence = 0;
 let applying = false;
 let composing = false;
 let selectedEditor: HTMLElement | null = null;
-let lastText: string | undefined;
+let lastContext: string | undefined;
+const debounceMs = 1001;
 const listeners = new AbortController();
 const capture = { capture: true, signal: listeners.signal };
 
@@ -93,7 +94,9 @@ function current(request: Pending): boolean {
   if (request.page !== location.href || !state.input.isConnected) return false;
   const now = read(state.input);
   return !!now && now.root === state.root && now.text === state.text && now.cursor === state.cursor
-    && now.mode === state.mode && problem(state.root) === request.problem;
+    && now.mode === state.mode && now.language === state.language
+    && now.modelId === state.modelId && now.modelVersion === state.modelVersion
+    && problem(state.root) === request.problem;
 }
 
 function receive(response: Response): void {
@@ -132,11 +135,16 @@ function receive(response: Response): void {
   show(request.state, "");
 }
 
+function contextKey(state?: State): string | undefined {
+  return state && JSON.stringify([state.text, state.language, state.mode, state.modelId]);
+}
+
 function request(input: HTMLElement): void {
   const state = read(input);
   if (!state || state.root !== selectedEditor || !state.root.contains(document.activeElement)) return;
-  if (lastText === state.text) return;
-  lastText = state.text;
+  const key = contextKey(state);
+  if (lastContext === key) return;
+  lastContext = key;
   const task = problem(state.root);
   const offset = Math.max(0, Math.min(state.cursor - maxCode / 2, state.text.length - maxCode));
   const code = state.text.slice(offset, offset + maxCode);
@@ -167,10 +175,10 @@ function changed(event: Event): void {
   selectedEditor = root;
   hide();
   if (event instanceof InputEvent && ["historyUndo", "historyRedo"].includes(event.inputType)) {
-    lastText = read(input)?.text;
+    lastContext = contextKey(read(input));
     return;
   }
-  timer = window.setTimeout(() => request(input), 550);
+  timer = window.setTimeout(() => request(input), debounceMs);
 }
 
 async function commit(): Promise<void> {
@@ -186,7 +194,7 @@ async function commit(): Promise<void> {
     if (!listeners.signal.aborted && request.state.root.contains(document.activeElement) && current(request) && !apply(request.state, edit)) {
       notice(request.state, "Не удалось вставить правку.");
     }
-    lastText = read(request.state.input)?.text;
+    lastContext = contextKey(read(request.state.input));
   } finally {
     applying = false;
   }
@@ -215,7 +223,7 @@ retryButton.onclick = () => {
   hide();
   previous.state.input.focus({ preventScroll: true });
   if (!current(previous)) return;
-  lastText = undefined;
+  lastContext = undefined;
   request(previous.state.input);
 };
 accept.onclick = commit;
@@ -226,6 +234,13 @@ ui.addEventListener("mousedown", event => {
 
 window.addEventListener("keydown", event => {
   if (!event.isTrusted || event.isComposing || event.altKey || event.shiftKey || event.ctrlKey || event.metaKey) return;
+  const active = pending ?? retryable;
+  if ((event.key === "Tab" || event.key === "Escape") && active && draft.hidden
+    && active.state.root.contains(document.activeElement) && nativeCompletionVisible(active.state.root)) {
+    // Let the editor accept/dismiss its own completion using its normal keyboard handler.
+    hide();
+    return;
+  }
   if (event.key === "Escape" && (pending || retryable)) {
     event.preventDefault();
     event.stopImmediatePropagation();

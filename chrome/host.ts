@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { CodexClient, SignInRequired } from "../src/codex/client";
 import { isRecord } from "../src/suggestions/patch";
 import { browserSnapshot } from "./context";
-import { validRequest, type Request, type Response } from "./protocol";
+import { validRequest, type ModelListResponse, type Request, type Response } from "./protocol";
 
 declare const PAIRLINE_VERSION: string;
 
@@ -17,7 +17,7 @@ async function bundledCodex(): Promise<string | undefined> {
   return extension && join(root, extension, "bin", "windows-x86_64", "codex.exe");
 }
 
-function send(reply: Response): void {
+function send(reply: Response | ModelListResponse): void {
   const data = Buffer.from(JSON.stringify(reply));
   const header = Buffer.alloc(4);
   header.writeUInt32LE(data.length);
@@ -26,11 +26,12 @@ function send(reply: Response): void {
 
 async function main(): Promise<void> {
   const bundled = await bundledCodex();
+  let selectedModel = "";
   const client = new CodexClient({
     cwd: join(process.env.LOCALAPPDATA || tmpdir(), "Pairline", "chrome"),
     executablePath: () => process.env.PAIRLINE_CODEX_PATH ?? "",
     preferredExecutable: () => bundled,
-    model: () => "",
+    model: () => selectedModel,
     version: PAIRLINE_VERSION,
   });
   let active: { id: number; controller: AbortController } | undefined;
@@ -45,6 +46,7 @@ async function main(): Promise<void> {
     queued = undefined;
     const controller = new AbortController();
     active = { id: request.id, controller };
+    selectedModel = request.model ?? "";
     try {
       await suggest(request, controller.signal);
     } finally {
@@ -61,8 +63,18 @@ async function main(): Promise<void> {
     } catch (error) {
       if (signal.aborted) return;
       send({ id, error: error instanceof SignInRequired ? "Войдите в Codex через ChatGPT."
-        : error instanceof Error && error.message.startsWith("Codex не успел") ? error.message
+        : error instanceof Error && (error.message.startsWith("Codex не успел") || error.message.startsWith("Выбранная модель")) ? error.message
         : "Проверьте подключение к Codex и повторите ввод." });
+    }
+  }
+
+  async function listModels(): Promise<void> {
+    try {
+      const models = await client.models();
+      if (!stopping) send({ type: "listModels", models: models.map(({ model, displayName }) => ({ model, displayName })) });
+    } catch (error) {
+      if (!stopping) send({ type: "listModels", error: error instanceof SignInRequired
+        ? "Войдите в Codex через ChatGPT." : "Не удалось получить список моделей Codex." });
     }
   }
 
@@ -76,7 +88,9 @@ async function main(): Promise<void> {
         if (pending.length < size + 4) break;
         const message: unknown = JSON.parse(pending.toString("utf8", 4, size + 4));
         pending = pending.subarray(size + 4);
-        if (isRecord(message) && typeof message.cancel === "number") {
+        if (isRecord(message) && message.type === "listModels") {
+          void listModels();
+        } else if (isRecord(message) && typeof message.cancel === "number") {
           if (active && message.cancel === active.id) active.controller.abort();
           if (queued && message.cancel === queued.id) queued = undefined;
         } else if (validRequest(message)) {

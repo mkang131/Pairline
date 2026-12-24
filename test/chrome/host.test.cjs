@@ -49,6 +49,12 @@ test("native host validates, cancels and forwards the task to Codex", { timeout:
     buffer = buffer.subarray(end);
     return reply;
   }
+  child.stdin.write(frame({ type: "listModels" }));
+  const catalog = await nextReply();
+  assert.equal(catalog.type, "listModels");
+  assert.deepEqual(catalog.models, [
+    { model: "test-light", displayName: "Test Light" }, { model: "test-power", displayName: "Test Power" },
+  ]);
   const message = frame(request);
   child.stdin.write(message.subarray(0, 3));
   child.stdin.write(Buffer.concat([message.subarray(3), frame({ cancel: 1 }),
@@ -86,11 +92,18 @@ test("native host validates, cancels and forwards the task to Codex", { timeout:
   const recovered = await nextReply();
   assert.equal(recovered.id, 8);
   assert.equal(recovered.edit?.after, "Math.min(\n    value, limit)");
+  child.stdin.write(frame({ ...request, id: 9, model: "test-power" }));
+  assert.equal((await nextReply()).id, 9);
+  child.stdin.write(frame({ ...request, id: 10, model: "unavailable-model" }));
+  const unavailable = await nextReply();
+  assert.equal(unavailable.id, 10);
+  assert.match(unavailable.error, /Выбранная модель недоступна/);
   child.stdin.end();
   assert.equal((await once(child, "exit"))[0], 0);
   const eventsLog = readFileSync(events, "utf8").trim().split("\n").map(line => JSON.parse(line));
   const turns = eventsLog.filter(event => event.method === "turn/start");
-  assert.equal(turns.length, 6);
+  assert.equal(turns.length, 7);
+  assert.ok(eventsLog.some(event => event.method === "thread/start" && event.model === "test-power"));
   assert.match(turns[4].input.excerpt.join("\n"), /slow-cancel/);
   assert.match(turns[5].input.excerpt.join("\n"), /slow-new/);
   assert.match(turns[2].input.problem, /^Начало.*Конец$/s);

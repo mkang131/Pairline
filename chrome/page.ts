@@ -6,6 +6,8 @@ export interface State {
   text: string;
   cursor: number;
   language: string;
+  modelId?: string;
+  modelVersion?: number;
   x: number;
   y: number;
   mode: "monaco" | "insert" | "textarea";
@@ -14,6 +16,34 @@ export interface State {
 const editorSelector = ".monaco-editor, .cm-editor, .ace_editor, .CodeMirror";
 export const inputSelector = editorSelector + ", textarea, [contenteditable=true], [contenteditable=plaintext-only], [contenteditable='']";
 const contest = location.origin === "https://new.contest.yandex.ru" && taskPath.test(location.pathname);
+
+function hidden(element: HTMLElement): boolean {
+  if (element.hidden) return true;
+  const style = getComputedStyle(element);
+  return style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
+    || style.contentVisibility === "hidden" || Number(style.opacity) === 0;
+}
+
+// Some editors put completion widgets outside the editor's DOM.
+export function nativeCompletionVisible(root: HTMLElement): boolean {
+  const selector = root.matches(".monaco-editor") ? ".suggest-widget.visible"
+    : root.matches(".cm-editor") ? ".cm-tooltip-autocomplete"
+    : root.matches(".CodeMirror") ? ".CodeMirror-hints"
+    : root.matches(".ace_editor") ? ".ace_autocomplete" : "";
+  if (!selector) return false;
+  return [...document.querySelectorAll<HTMLElement>(selector)].some(widget => {
+    const owner = widget.closest(editorSelector);
+    const bounds = widget.getBoundingClientRect();
+    return (!owner || owner === root) && bounds.width > 0 && bounds.height > 0 && !hiddenInTree(widget);
+  });
+}
+
+function hiddenInTree(element: HTMLElement): boolean {
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    if (hidden(node)) return true;
+  }
+  return false;
+}
 
 export function editorRoot(input: HTMLElement): HTMLElement | null {
   const root = input.closest<HTMLElement>(editorSelector) ?? input.closest<HTMLElement>(inputSelector);
@@ -40,7 +70,7 @@ function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
 export function read(input: HTMLElement): State | undefined {
   if (!input.isConnected) return;
   const root = editorRoot(input);
-  if (!root) return;
+  if (!root || hiddenInTree(root)) return;
   const bounds = root.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   if (root.matches(".monaco-editor")) {
@@ -91,7 +121,7 @@ function editableText(root: HTMLElement, range: Range): { text: string; cursor?:
       text += node.data;
       return;
     }
-    if (!(node instanceof HTMLElement) || node.hidden || node.matches("script,style,[contenteditable=false]")) return;
+    if (!(node instanceof HTMLElement) || node.matches("script,style,[contenteditable=false]") || hidden(node)) return;
     if (node instanceof HTMLBRElement) {
       if (lineBreak) text += "\n";
       // A lone BR is the browser's placeholder for an empty editable line.
@@ -116,7 +146,8 @@ function editableText(root: HTMLElement, range: Range): { text: string; cursor?:
 function visibleCode(root: HTMLElement, input: HTMLElement): State | undefined {
   const cursorSelector = ".cursor, .cm-cursor, .ace_cursor, .CodeMirror-cursor";
   const caret = root.querySelector<HTMLElement>(cursorSelector);
-  const lines = [...root.querySelectorAll<HTMLElement>(".view-line, .cm-line, .ace_line, .CodeMirror-line")];
+  const lines = [...root.querySelectorAll<HTMLElement>(".view-line, .cm-line, .ace_line, .CodeMirror-line")]
+    .filter(line => line.getClientRects().length > 0 && !hiddenInTree(line));
   const selection = window.getSelection();
   if (selection && !selection.isCollapsed && root.contains(selection.anchorNode)) return;
   if (root.querySelector(".selected-text, .cm-selectionBackground, .ace_selection")) return;
@@ -134,9 +165,26 @@ function visibleCode(root: HTMLElement, input: HTMLElement): State | undefined {
   const hit = document.caretRangeFromPoint(point.left + 1, point.top + point.height / 2);
   if (hit && line.contains(hit.startContainer)) range.setEnd(hit.startContainer, hit.startOffset);
   else if (line.textContent && point.left < range.getBoundingClientRect().right - 2) return;
-  const text = lines.map(item => (item.textContent ?? "").replaceAll("\u00a0", " "));
-  const cursor = text.slice(0, index).reduce((sum, item) => sum + item.length + 1, 0) + range.toString().length;
+  const text = lines.map(item => visibleLineText(item));
+  const cursor = text.slice(0, index).reduce((sum, item) => sum + item.length + 1, 0) + visibleLineText(line, range).length;
   return { root, input, text: text.join("\n"), cursor, language: language(), x: point.left, y: point.bottom, mode: "insert" };
+}
+
+// Read exactly the same visible text nodes for the full line and the caret prefix.
+function visibleLineText(line: HTMLElement, prefix?: Range): string {
+  let text = "";
+  function visit(node: Node): void {
+    if (node instanceof Text) {
+      if (!prefix) text += node.data;
+      else if (node === prefix.endContainer) text += node.data.slice(0, prefix.endOffset);
+      else if (prefix.comparePoint(node, node.length) === 0) text += node.data;
+      return;
+    }
+    if (!(node instanceof HTMLElement) || node.matches("script,style") || hidden(node)) return;
+    for (const child of node.childNodes) visit(child);
+  }
+  visit(line);
+  return text.replaceAll("\u00a0", " ");
 }
 
 function language(): string {
@@ -169,7 +217,9 @@ export function problem(root: HTMLElement): string | undefined {
 
 export function apply(state: State, edit: Edit): boolean {
   const { root, input, mode, text, cursor } = state;
-  if (mode === "monaco") return queryEditor<boolean>(root, { edit, expected: text, cursor }) === true;
+  if (mode === "monaco") return queryEditor<boolean>(root, {
+    edit, expected: text, cursor, language: state.language, modelId: state.modelId, modelVersion: state.modelVersion,
+  }) === true;
   if (document.activeElement !== input && !root.contains(document.activeElement)) return false;
   if (root instanceof HTMLTextAreaElement) {
     root.setSelectionRange(edit.start, edit.end);

@@ -81,8 +81,11 @@ export class Suggestions implements vscode.Disposable {
     const proposal = this.activeProposal();
     if (!proposal || this.applying) return;
     const patch = proposal.patch;
-    const active = vscode.window.activeTextEditor?.document;
-    if (needsFullPreview(patch) && !(active && (active === proposal.draft || this.preview.showsCurrentDiff(active)))) {
+    const active = vscode.window.activeTextEditor;
+    const reviewed = active && (active.document === proposal.draft || this.preview.showsCurrentDiff(active.document));
+    const visibleInline = active && !needsFullPreview(patch) && this.canShow(active, proposal);
+    if (!reviewed && !visibleInline) {
+      // A command-palette acceptance must not apply a hidden or unreviewed patch.
       await this.showDiff();
       return;
     }
