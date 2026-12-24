@@ -16,11 +16,17 @@ const pageHtml = `<!doctype html><meta charset="utf-8"><title>Основы Pytho
 // Only the native connection is replaced. Chrome runs the real MV3 worker and content scripts.
 function mockNative() {
   globalThis.requests = [];
+  globalThis.replies = [];
   chrome.action.onClicked.addListener = listener => { globalThis.clickAction = listener; };
   chrome.runtime.connectNative = () => {
     let reply;
     return {
-      onMessage: { addListener: fn => { reply = fn; } },
+      onMessage: { addListener: fn => {
+        reply = result => {
+          fn(result);
+          if (result.id) replies.push(result.id);
+        };
+      } },
       onDisconnect: { addListener: () => {} }, disconnect() {},
       postMessage(message) {
         requests.push(message);
@@ -31,11 +37,13 @@ function mockNative() {
         const { id, code, cursor } = message;
         if (code === "timeout" && requests.filter(item => item.code === code).length === 1) return;
         if (code === "noedit") return reply({ id });
+        if (code === "error") return reply({ id, error: "Ошибка Codex" });
         const after = '"Как Вас зовут?\\n")';
         const edit = { start: cursor, end: cursor, before: "", after };
+        if (code === "unicode") edit.after = "👩‍💻é\n    print(42)";
         if (code === "my_var =") Object.assign(edit, { start: 0, before: code, after: "name = input()" });
         if (code.endsWith("old")) Object.assign(edit, { start: cursor - 3, before: "old", after: "new" });
-        setTimeout(() => reply({ id, edit }), code.includes("slow") ? 1100 : 20);
+        setTimeout(() => reply({ id, edit }), code.endsWith("slow") ? 1100 : 20);
       },
     };
   };
@@ -56,8 +64,6 @@ async function openBrowser(t) {
   writeFileSync(manifestFile, JSON.stringify(manifest));
   const workerFile = join(extension, "worker.js");
   writeFileSync(workerFile, "(" + mockNative + ")();\n" + readFileSync(workerFile, "utf8"));
-  const contentFile = join(extension, "content.js");
-  writeFileSync(contentFile, readFileSync(contentFile, "utf8").replace('mode: "closed"', 'mode: "open"'));
   const browser = await chromium.launchPersistentContext(join(folder, "profile"), {
     channel: "chromium", headless: true,
     executablePath: process.env.PAIRLINE_CHROMIUM,
@@ -77,33 +83,98 @@ async function openBrowser(t) {
     if (url.pathname.startsWith("/vs/")) return route.fulfill({ path: resolve("node_modules/monaco-editor/min" + url.pathname) });
     return route.abort();
   });
-  const preview = page.locator("pre span");
-  const draft = page.getByLabel("Правка Pairline");
   const requests = () => worker.evaluate(() => globalThis.requests);
-  const badge = () => worker.evaluate(async () => {
+  const enabled = (toggle = false) => worker.evaluate(async toggle => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    return chrome.action.getBadgeText({ tabId: tab.id });
-  });
-  const toggle = () => worker.evaluate(async () => {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    await globalThis.clickAction(tab);
-    return chrome.action.getBadgeText({ tabId: tab.id });
-  });
-  const type = async code => {
-    await page.keyboard.type(code);
-    await preview.waitFor();
+    if (toggle) await globalThis.clickAction(tab);
+    const title = await chrome.action.getTitle({ tabId: tab.id });
+    return title.includes("Выключить автодополнение");
+  }, toggle);
+  let received = 0;
+  const toggle = async () => {
+    received = await worker.evaluate(() => replies.length);
+    return enabled(true);
   };
-  return { browser, page, worker, errors, preview, draft, requests, badge, toggle, type };
+  const waitForReply = async () => {
+    const count = await worker.evaluate(async received => {
+      const deadline = Date.now() + 4500;
+      while (Date.now() < deadline) {
+        if (replies.length > received) return replies.length;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }, received);
+    assert.ok(count, "Expected a response from the native host");
+    received = count;
+    await page.waitForTimeout(50);
+  };
+  const type = async code => {
+    received = await worker.evaluate(() => replies.length);
+    await page.keyboard.type(code);
+    await waitForReply();
+  };
+  return { browser, page, worker, errors, requests, enabled, toggle, type, waitForReply };
 }
 
+test("Silent Tab completion types graphemes and stops on interaction or stale context", { timeout: 35000 }, async t => {
+  const { page, worker, requests, errors, toggle, type } = await openBrowser(t);
+  await page.goto(pageUrl);
+  await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
+  const field = page.locator("#input");
+  await field.focus();
+  const original = await page.evaluate(() => document.documentElement.outerHTML);
+  assert.equal(await toggle(), true);
+  await type("unicode");
+  assert.equal(await page.evaluate(() => document.documentElement.outerHTML), original);
+  assert.equal(await worker.evaluate(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return chrome.action.getBadgeText({ tabId: tab.id });
+  }), "");
+  const start = "unicode";
+  const completion = "👩‍💻é\n    print(42)";
+  const result = start + completion;
+  await field.evaluate(input => {
+    window.steps = [];
+    input.addEventListener("input", () => window.steps.push(input.value));
+  });
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(expected => document.querySelector("#input").value === expected, result);
+  const steps = await page.evaluate(() => window.steps);
+  assert.equal(steps[0], start + "👩‍💻");
+  assert.equal(steps[1], start + "👩‍💻é");
+  assert.equal(steps.at(-1), result);
+  assert.ok(steps.length > 10);
+  await page.waitForTimeout(1100);
+  assert.equal((await requests()).length, 1, "The extension's input must not trigger another request");
+  await page.keyboard.press("Control+z");
+  assert.equal(await field.inputValue(), start);
+
+  for (const action of ["Escape", "x", "cursor", "problem", "disable"]) {
+    await type("a");
+    const prefix = await field.inputValue();
+    await page.keyboard.press("Tab");
+    await page.waitForFunction(prefix => document.querySelector("#input").value.length > prefix.length, prefix);
+    if (action === "cursor") await field.evaluate(input => input.setSelectionRange(0, 0));
+    else if (action === "problem") await page.locator("article p").first().evaluate(p => { p.textContent = "Новое условие"; });
+    else if (action === "disable") assert.equal(await toggle(), false);
+    else await page.keyboard.press(action);
+    const partial = await field.inputValue();
+    assert.ok(partial.length > prefix.length && partial.length < prefix.length + output.length);
+    if (action === "x") assert.ok(partial.endsWith("x"));
+    await page.waitForTimeout(300);
+    assert.equal(await field.inputValue(), partial, action);
+    await page.keyboard.press("Control+End");
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("Navigation and editor replacement stop the old session", { timeout: 35000 }, async t => {
-  const { page, preview, requests, badge, toggle, type, errors } = await openBrowser(t);
+  const { page, requests, enabled, toggle, type, errors, waitForReply } = await openBrowser(t);
   const sent = async () => (await requests()).filter(item => item.id);
   await page.goto(pageUrl);
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
   const field = page.locator("#input");
   await field.focus();
-  assert.equal(await toggle(), "ON");
+  assert.equal(await toggle(), true);
   await type("my_var =");
   await page.keyboard.press("Escape");
   await page.evaluate(() => {
@@ -113,17 +184,17 @@ test("Navigation and editor replacement stop the old session", { timeout: 35000 
   });
   await page.keyboard.type("my_var =");
   await page.waitForTimeout(1200);
-  assert.equal(await badge(), "");
+  assert.equal(await enabled(), false);
   assert.equal((await sent()).length, 1, "The inactive tab must not send requests");
-  assert.equal(await toggle(), "ON");
-  await preview.waitFor();
+  assert.equal(await toggle(), true);
+  await waitForReply();
   const next = await sent();
   assert.equal(next.length, 2);
   assert.equal(next[1].code, next[0].code);
   assert.match(next[1].problem, /Введите число/);
   await type("x");
   assert.equal((await sent()).length, 3, "Only one listener may send a request");
-  assert.equal(await page.locator("pre span:visible").count(), 1);
+  assert.equal(await page.getByText(/Pairline|Codex|Принять/).count(), 0);
 
   // Some task sites reuse the URL and replace only the displayed problem.
   await page.evaluate(() => {
@@ -133,62 +204,61 @@ test("Navigation and editor replacement stop the old session", { timeout: 35000 
   await type("my_var =x");
   assert.match((await sent()).at(-1).problem, /Введите строку/);
   await page.keyboard.type("slow");
-  await page.getByText("Pairline · Codex…").waitFor();
+  await page.waitForTimeout(1100);
   const pending = (await sent()).at(-1);
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
   await field.focus();
   await page.keyboard.type("new editor");
   await page.waitForTimeout(1200);
-  assert.equal(await badge(), "");
+  assert.equal(await enabled(), false);
   assert.ok((await requests()).some(item => item.cancel === pending.id));
   assert.ok(!(await sent()).some(item => item.code === "new editor"));
-  assert.equal(await preview.isVisible(), false);
-  assert.equal(await toggle(), "ON");
-  await preview.waitFor();
+  assert.equal(await toggle(), true);
+  await waitForReply();
   assert.equal((await sent()).at(-1).code, "new editor");
   assert.deepEqual(errors, []);
 });
 
 test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t => {
-  const { browser, page, worker, errors, preview, draft, requests, badge, toggle, type } = await openBrowser(t);
+  const { browser, page, worker, errors, requests, enabled, toggle, type, waitForReply } = await openBrowser(t);
   await page.goto(pageUrl);
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
   const field = page.locator("#input");
   await field.focus();
-  assert.equal(await toggle(), "ON");
+  assert.equal(await toggle(), true);
   await page.keyboard.type("name = input(");
   await page.waitForTimeout(650);
   assert.equal((await requests()).length, 0, "A pause shorter than 1001ms must not trigger Codex");
-  await preview.waitFor();
+  await waitForReply();
   const [first] = await requests();
   assert.match(first.problem, /Привет всем!.*Формат ввода.*Как Вас зовут\?/s);
   assert.doesNotMatch(first.problem, /Отправить/);
   assert.equal(first.code, "name = input(");
   assert.equal(first.language, "python");
-  assert.equal(await preview.textContent(), output);
+  assert.equal(await field.inputValue(), first.code);
   await page.keyboard.press("Tab");
+  await page.waitForFunction(expected => document.querySelector("#input").value === expected, first.code + output);
   assert.equal(await field.inputValue(), first.code + output);
   await page.keyboard.press("Control+z");
   assert.equal(await field.inputValue(), first.code);
   await type("x");
-  await page.getByText("Изменить").click();
-  await draft.fill("edited");
-  await page.getByText("Применить").click();
-  assert.equal(await field.inputValue(), first.code + "xedited");
-  await type("old");
   await page.keyboard.press("Escape");
-  assert.equal(await field.inputValue(), first.code + "xeditedold");
+  await type("old");
+  assert.equal(await field.inputValue(), first.code + "xold");
   const saved = (await requests()).length;
   await page.keyboard.press("Control+s");
   await page.waitForTimeout(1200);
   assert.equal((await requests()).length, saved);
   await type("old");
   await page.keyboard.press("Tab");
-  assert.equal(await field.inputValue(), first.code + "xeditedoldnew");
+  assert.equal(await field.inputValue(), first.code + "xoldold", "A hidden replacement must be ignored");
+  assert.equal(await field.evaluate(element => element === document.activeElement), false);
+  await field.focus();
   await page.keyboard.type("slow");
-  await page.getByText("Pairline · Codex…").waitFor();
+  await page.waitForTimeout(1100);
   await page.keyboard.press("x");
-  await preview.waitFor();
+  await page.waitForTimeout(1200);
+  assert.ok((await requests()).at(-1).code.endsWith("slowx"));
   assert.ok((await requests()).some(item => item.cancel));
   await page.evaluate(() => { history.pushState({}, "", "?id=2"); });
   await page.keyboard.press("Tab");
@@ -199,7 +269,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.ok(!(await requests()).some(item => item.code === "unrelated"));
   for (const exposed of [true, false]) {
     await page.goto(pageUrl);
-    assert.equal(await toggle(), "ON");
+    assert.equal(await toggle(), true);
     await page.addScriptTag({ url: "/vs/loader.js" });
     await page.evaluate(exposed => new Promise(resolve => {
       require.config({ paths: { vs: "/vs" } });
@@ -216,34 +286,32 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
     }), exposed);
     await type("name = input(");
     const request = (await requests()).at(-1);
-    assert.equal(request.insertOnly, !exposed);
+    assert.equal(request.insertOnly, true);
     assert.equal(request.language, exposed ? "example_lang" : "python");
     await page.keyboard.press("Tab");
-    await page.waitForFunction(() => instance.getValue().includes("Как Вас зовут?"));
+    await page.waitForFunction(expected => instance.getValue() === expected, first.code + output);
     assert.equal(await page.evaluate(() => instance.getValue()), first.code + output, "Monaco exposed=" + exposed);
     await page.keyboard.press("Control+z");
-    assert.equal(await page.evaluate(() => instance.getValue()), first.code);
-    await type("x");
-    await page.getByText("Изменить").click();
-    await draft.fill("edited");
-    await page.getByText("Применить").click();
-    await page.waitForFunction(() => instance.getValue().endsWith("edited"));
-    assert.equal(await page.evaluate(() => instance.getValue()), first.code + "xedited", "Draft on Monaco exposed=" + exposed);
+    if (exposed) {
+      assert.equal(await page.evaluate(() => instance.getValue()), first.code);
+    } else {
+      const partial = await page.evaluate(() => instance.getValue());
+      assert.ok(partial.startsWith(first.code) && partial.length < first.code.length + output.length);
+      await page.evaluate(value => { instance.setValue(value); instance.setPosition({ lineNumber: 1, column: value.length + 1 }); }, first.code);
+    }
+
     await type("y");
     await page.locator("article p").first().evaluate(element => { element.textContent = "Другая задача"; });
     await page.keyboard.press("Tab");
     assert.ok(!(await page.evaluate(() => instance.getValue())).includes(output));
     if (!exposed) {
       await page.evaluate(() => { instance.setValue(""); instance.focus(); });
-      await page.keyboard.type("my_var =");
-      await draft.waitFor();
-      assert.equal(await draft.inputValue(), "name = input()");
-      assert.ok(await page.getByText(/Скопируйте замену/).isVisible());
-      assert.equal(await page.getByText("Tab · Принять").isVisible(), false);
+      await type("my_var =");
+      assert.equal(await page.getByText(/Скопируйте замену|Принять/).count(), 0);
       await page.keyboard.press("Escape");
       assert.equal(await page.evaluate(() => instance.getValue()), "my_var =");
     } else {
-      // Changing the language while keeping the text/caret must invalidate the old preview.
+      // Changing the language while keeping the text/caret must invalidate the old completion.
       await page.evaluate(() => { instance.setValue(""); instance.focus(); });
       await type("stale");
       assert.equal((await requests()).at(-1).language, "example_lang");
@@ -253,7 +321,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
       });
       await page.keyboard.press("Tab");
       assert.ok(!(await page.evaluate(() => instance.getValue())).includes(output));
-      await preview.waitFor({ state: "hidden" });
+
       // Swapping the Monaco document without changing content or caret is stale too.
       await page.evaluate(() => { instance.setValue(""); instance.focus(); });
       await type("same");
@@ -267,7 +335,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
       });
       await page.keyboard.press("Tab");
       assert.ok(!(await page.evaluate(() => instance.getValue())).includes(output));
-      await preview.waitFor({ state: "hidden" });
+
       // Real Monaco autocomplete must win when its widget is open.
       await page.evaluate(() => {
         monaco.languages.register({ id: "native_completion" });
@@ -287,14 +355,14 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
         instance.focus();
       });
       // Monaco can recreate its editor DOM when the model changes; explicitly select it again.
-      if (await badge() === "ON") assert.equal(await toggle(), "");
-      assert.equal(await toggle(), "ON");
+      if (await enabled()) assert.equal(await toggle(), false);
+      assert.equal(await toggle(), true);
       await type("native");
       await page.evaluate(() => instance.trigger("keyboard", "editor.action.triggerSuggest", {}));
       await page.locator(".suggest-widget.visible").waitFor();
       await page.keyboard.press("Tab");
       await page.waitForFunction(() => instance.getValue() === "nativeCandidate");
-      await preview.waitFor({ state: "hidden" });
+
       await page.evaluate(() => {
         monaco.languages.register({ id: "invalid@language" });
         monaco.editor.setModelLanguage(instance.getModel(), "invalid@language");
@@ -302,7 +370,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
       });
       const beforeInvalid = (await requests()).length;
       await page.keyboard.type("x");
-      await page.getByText(/параметры редактора/).waitFor();
+      await page.waitForTimeout(1200);
       assert.equal((await requests()).length, beforeInvalid);
     }
   }
@@ -313,10 +381,11 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await page.keyboard.type("name = input(");
   await page.waitForTimeout(1200);
   assert.equal((await requests()).length, before);
-  assert.equal(await toggle(), "ON");
-  await preview.waitFor();
+  assert.equal(await toggle(), true);
+  await waitForReply();
   assert.equal((await requests()).at(-1).problem, undefined);
   await page.keyboard.press("Tab");
+  await page.waitForFunction(expected => document.querySelector("#other").value === expected, first.code + output);
   assert.equal(await plain.inputValue(), "name = input(" + output);
   const second = await browser.newPage();
   await second.route("**/*", route => route.fulfill({ contentType: "text/html", body: pageHtml }));
@@ -329,8 +398,8 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await page.bringToFront();
   await plain.focus();
   await type("x");
-  assert.equal(await toggle(), "");
-  await preview.waitFor({ state: "hidden" });
+  assert.equal(await toggle(), false);
+
   const paused = (await requests()).length;
   await page.keyboard.type("y");
   await page.waitForTimeout(1200);
@@ -355,23 +424,23 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
     cursor.style.height = point.height + "px";
   });
   await page.locator(".cm-editor").focus();
-  assert.equal(await toggle(), "ON");
-  await preview.waitFor();
+  assert.equal(await toggle(), true);
+  await waitForReply();
   const visible = (await requests()).filter(item => item.id).at(-1);
   assert.equal(visible.code, "first\nabcd");
   assert.equal(visible.cursor, "first\nab".length);
   assert.equal(visible.insertOnly, true);
-  assert.equal(await toggle(), "");
+  assert.equal(await toggle(), false);
   await page.locator("#code").evaluate(element => {
     element.innerHTML = '<pre contenteditable="true" id="editable"></pre><input type="password" id="secret">'
       + '<textarea id="notes"></textarea><div id="multiline" contenteditable="true"><div>first<span style="display:none">HIDDEN_DISPLAY</span><span style="visibility:hidden">HIDDEN_VISIBILITY</span><span style="opacity:0">HIDDEN_OPACITY</span></div><div><br></div><div>second</div></div>';
   });
   const editable = page.locator("#editable");
   await editable.focus();
-  assert.equal(await toggle(), "ON");
+  assert.equal(await toggle(), true);
   await type("name = input(");
   await page.keyboard.press("Tab");
-  await page.waitForFunction(() => document.querySelector("#editable").innerText.includes("Как Вас зовут?"));
+  await page.waitForFunction(expected => document.querySelector("#editable").innerText === expected, first.code + output);
   assert.equal(await editable.innerText(), "name = input(" + output);
   const beforeNotes = (await requests()).length;
   await page.locator("#notes").focus();
@@ -382,11 +451,11 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await page.keyboard.type("fixture");
   await page.waitForTimeout(1200);
   assert.ok(!(await requests()).some(item => item.code?.includes("fixture")));
-  assert.equal(await toggle(), "");
+  assert.equal(await toggle(), false);
   await page.locator("#multiline").focus();
   await page.keyboard.press("Control+End");
-  assert.equal(await toggle(), "ON");
-  await preview.waitFor();
+  assert.equal(await toggle(), true);
+  await waitForReply();
   await type("x");
   const multiline = (await requests()).at(-1);
   assert.equal(multiline.code, "first\n\nsecondx");
@@ -409,23 +478,29 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await page.keyboard.type("after-reload");
   await page.waitForTimeout(1200);
   assert.ok(!(await requests()).some(item => item.code === "after-reload"));
-  assert.equal(await toggle(), "ON");
-  await preview.waitFor();
-  await page.keyboard.press("Control+a");
-  await page.keyboard.type("noedit");
-  await page.getByText("Codex не предложил продолжение.").waitFor();
+  assert.equal(await toggle(), true);
+  await waitForReply();
+  for (const code of ["noedit", "error"]) {
+    await page.keyboard.press("Control+a");
+    await type(code);
+    assert.equal(await page.getByText(/Pairline|Codex/).count(), 0);
+    await page.keyboard.press("Tab");
+    assert.equal(await plain.inputValue(), code);
+    await plain.focus();
+  }
   await page.keyboard.press("Control+a");
   await page.keyboard.type("timeout");
-  await page.getByText("Pairline · Codex…").waitFor();
+  await page.waitForTimeout(1100);
   const timedOut = (await requests()).find(item => item.code === "timeout");
-  await page.getByText(/Время ожидания истекло/).waitFor({ timeout: 18000 });
+  await page.waitForTimeout(15100);
+  assert.equal(await page.getByText(/Pairline|Codex|Повторить запрос/).count(), 0);
   assert.ok((await requests()).some(item => item.cancel === timedOut.id));
-  // Retry the same snapshot without modifying the code.
-  await page.getByRole("button", { name: "Повторить запрос" }).click();
-  await preview.waitFor();
+  // A fresh activation can request the same code after a timeout.
+  assert.equal(await toggle(), false);
+  assert.equal(await toggle(), true);
+  await waitForReply();
   const retried = (await requests()).filter(item => item.code === "timeout");
   assert.equal(retried.length, 2);
-  assert.notEqual(retried[0].id, retried[1].id);
   assert.equal(await plain.inputValue(), "timeout");
 
   // The actual extension options page lists the models from the native host,

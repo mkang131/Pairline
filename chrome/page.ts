@@ -8,8 +8,6 @@ export interface State {
   language: string;
   modelId?: string;
   modelVersion?: number;
-  x: number;
-  y: number;
   mode: "monaco" | "insert" | "textarea";
 }
 
@@ -79,10 +77,7 @@ export function read(input: HTMLElement): State | undefined {
   }
   if (root instanceof HTMLTextAreaElement) {
     if (root.selectionStart !== root.selectionEnd) return;
-    return {
-      root, input, text: root.value, cursor: root.selectionStart, language: language(),
-      x: bounds.left + 12, y: bounds.top + 34, mode: "textarea",
-    };
+    return { root, input, text: root.value, cursor: root.selectionStart, language: language(), mode: "textarea" };
   }
   if (!root.matches(editorSelector) && root.isContentEditable) return editable(root, input);
   return visibleCode(root, input);
@@ -92,14 +87,9 @@ function editable(root: HTMLElement, input: HTMLElement): State | undefined {
   const selection = window.getSelection();
   if (!selection?.rangeCount || !selection.isCollapsed || !root.contains(selection.anchorNode)) return;
   const range = selection.getRangeAt(0);
-  const point = range.getBoundingClientRect();
   const { text, cursor } = editableText(root, range);
   if (cursor === undefined) return;
-  const bounds = root.getBoundingClientRect();
-  return {
-    root, input, text, cursor, language: language(), mode: "insert",
-    x: point.height ? point.left : bounds.left, y: point.height ? point.bottom : bounds.top + 26,
-  };
+  return { root, input, text, cursor, language: language(), mode: "insert" };
 }
 
 // Map the caret while serializing the same DOM nodes, including line breaks between blocks.
@@ -167,7 +157,7 @@ function visibleCode(root: HTMLElement, input: HTMLElement): State | undefined {
   else if (line.textContent && point.left < range.getBoundingClientRect().right - 2) return;
   const text = lines.map(item => visibleLineText(item));
   const cursor = text.slice(0, index).reduce((sum, item) => sum + item.length + 1, 0) + visibleLineText(line, range).length;
-  return { root, input, text: text.join("\n"), cursor, language: language(), x: point.left, y: point.bottom, mode: "insert" };
+  return { root, input, text: text.join("\n"), cursor, language: language(), mode: "insert" };
 }
 
 // Read exactly the same visible text nodes for the full line and the caret prefix.
@@ -215,20 +205,26 @@ export function problem(root: HTMLElement): string | undefined {
   }
 }
 
-export function apply(state: State, edit: Edit): boolean {
-  const { root, input, mode, text, cursor } = state;
-  if (mode === "monaco") return queryEditor<boolean>(root, {
-    edit, expected: text, cursor, language: state.language, modelId: state.modelId, modelVersion: state.modelVersion,
-  }) === true;
-  if (document.activeElement !== input && !root.contains(document.activeElement)) return false;
-  if (root instanceof HTMLTextAreaElement) {
-    root.setSelectionRange(edit.start, edit.end);
-    return document.execCommand("insertText", false, edit.after);
+export function undoStop(state: State): void {
+  if (state.mode === "monaco") queryEditor(state.root, { undoStop: true, modelId: state.modelId });
+  // Keep the browser's typing undo group separate from the user's preceding and following edits.
+  if (state.root instanceof HTMLTextAreaElement) {
+    const field = state.root;
+    field.setSelectionRange(field.selectionStart, field.selectionEnd, field.selectionDirection);
   }
-  if (edit.start !== cursor || edit.end !== cursor || !edit.after) return false;
-  if (!root.matches(editorSelector) && root.isContentEditable) return document.execCommand("insertText", false, edit.after);
-  // Editors with a private model handle paste as one undoable change. The system clipboard is untouched.
+}
+
+export function insert(state: State, value: string): boolean {
+  const { root, input, mode, text, cursor } = state;
+  if (mode === "monaco") {
+    const edit: Edit = { start: cursor, end: cursor, before: "", after: value };
+    return queryEditor<boolean>(root, {
+      edit, expected: text, cursor, language: state.language, modelId: state.modelId, modelVersion: state.modelVersion,
+    }) === true;
+  }
+  if (!root.matches(editorSelector)) return document.execCommand("insertText", false, value);
+  // Editors with a private model handle paste locally. The system clipboard is untouched.
   const data = new DataTransfer();
-  data.setData("text/plain", edit.after);
+  data.setData("text/plain", value);
   return !input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
 }
