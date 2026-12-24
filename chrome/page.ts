@@ -11,8 +11,9 @@ export interface State {
   mode: "monaco" | "insert" | "textarea";
 }
 
-const editorSelector = ".monaco-editor, .cm-editor, .ace_editor";
-export const inputSelector = editorSelector + ", textarea";
+const editorSelector = ".monaco-editor, .cm-editor, .ace_editor, .CodeMirror";
+export const inputSelector = editorSelector + ", textarea, [contenteditable=true], [contenteditable=plaintext-only], [contenteditable='']";
+const contest = location.origin === "https://new.contest.yandex.ru" && taskPath.test(location.pathname);
 
 function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
   let result: T | undefined;
@@ -27,9 +28,9 @@ function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
 }
 
 export function read(input: HTMLElement): State | undefined {
-  if (!taskPath.test(location.pathname) || !input.isConnected) return;
-  const root = input.closest<HTMLElement>(editorSelector) ?? input.closest("textarea");
-  if (!root || root.closest("form[role=search]")) return;
+  if (!input.isConnected) return;
+  const root = input.closest<HTMLElement>(editorSelector) ?? input.closest<HTMLElement>(inputSelector);
+  if (!root || root.closest("form[role=search], [aria-disabled=true], [aria-readonly=true]")) return;
   const bounds = root.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   if (root.matches(".monaco-editor")) {
@@ -38,23 +39,42 @@ export function read(input: HTMLElement): State | undefined {
   }
   if (root instanceof HTMLTextAreaElement) {
     if (root.disabled || root.readOnly || root.selectionStart !== root.selectionEnd) return;
-    if (document.querySelector(editorSelector) || !root.closest("main, [role=main], form")) return;
+    if (contest && (document.querySelector(editorSelector) || !root.closest("main, [role=main], form"))) return;
     return {
       root, input, text: root.value, cursor: root.selectionStart, language: language(),
       x: bounds.left + 12, y: bounds.top + 34, mode: "textarea",
     };
   }
+  if (!root.matches(editorSelector) && root.isContentEditable) return editable(root, input);
   return visibleCode(root, input);
+}
+
+function editable(root: HTMLElement, input: HTMLElement): State | undefined {
+  const selection = window.getSelection();
+  if (!selection?.rangeCount || !selection.isCollapsed || !root.contains(selection.anchorNode)) return;
+  const range = selection.getRangeAt(0);
+  const point = range.getBoundingClientRect();
+  const left = range.cloneRange();
+  left.setStart(root, 0);
+  const text = root.innerText;
+  const cursor = left.toString().length;
+  if (cursor > text.length) return;
+  const bounds = root.getBoundingClientRect();
+  return {
+    root, input, text, cursor, language: language(), mode: "insert",
+    x: point.height ? point.left : bounds.left, y: point.height ? point.bottom : bounds.top + 26,
+  };
 }
 
 // Bundled editors may expose only the rendered lines. In that case only insert at the caret.
 function visibleCode(root: HTMLElement, input: HTMLElement): State | undefined {
-  const caret = root.querySelector<HTMLElement>(".cursor, .cm-cursor, .ace_cursor");
-  const lines = [...root.querySelectorAll<HTMLElement>(".view-line, .cm-line, .ace_line")];
+  const cursorSelector = ".cursor, .cm-cursor, .ace_cursor, .CodeMirror-cursor";
+  const caret = root.querySelector<HTMLElement>(cursorSelector);
+  const lines = [...root.querySelectorAll<HTMLElement>(".view-line, .cm-line, .ace_line, .CodeMirror-line")];
   const selection = window.getSelection();
   if (selection && !selection.isCollapsed && root.contains(selection.anchorNode)) return;
   if (root.querySelector(".selected-text, .cm-selectionBackground, .ace_selection")) return;
-  if (root.querySelectorAll(".cursor, .cm-cursor, .ace_cursor").length > 1) return;
+  if (root.querySelectorAll(cursorSelector).length > 1) return;
   const point = caret?.getBoundingClientRect() ?? (selection?.rangeCount ? selection.getRangeAt(0).getBoundingClientRect() : undefined);
   if (!point || !point.height) return;
   const index = lines.findIndex(line => {
@@ -78,6 +98,7 @@ function language(): string {
 }
 
 export function problem(root: HTMLElement): string | undefined {
+  if (!contest) return;
   const headings = document.querySelectorAll<HTMLElement>("h1,h2,h3,h4,[role=heading],p,div,span,strong,b");
   for (const heading of headings) {
     if (heading.childElementCount > 2 || !/^формат ввода\s*:?$/i.test(heading.textContent?.trim() ?? "")) continue;
@@ -109,6 +130,7 @@ export function apply(state: State, edit: Edit): boolean {
     return document.execCommand("insertText", false, edit.after);
   }
   if (edit.start !== cursor || edit.end !== cursor || !edit.after) return false;
+  if (!root.matches(editorSelector) && root.isContentEditable) return document.execCommand("insertText", false, edit.after);
   // Editors with a private model handle paste as one undoable change. The system clipboard is untouched.
   const data = new DataTransfer();
   data.setData("text/plain", edit.after);

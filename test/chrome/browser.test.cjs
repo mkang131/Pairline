@@ -16,6 +16,7 @@ const pageHtml = `<!doctype html><meta charset="utf-8"><title>Основы Pytho
 // Only the native connection is replaced. Chrome runs the real MV3 worker and content scripts.
 function mockNative() {
   globalThis.requests = [];
+  chrome.action.onClicked.addListener = listener => { globalThis.clickAction = listener; };
   chrome.runtime.connectNative = () => {
     let reply;
     return {
@@ -38,6 +39,14 @@ test("Chrome extension in a clean Chromium profile", { timeout: 65000 }, async t
   const folder = mkdtempSync(resolve(".pairline-build/chrome-test-"));
   const extension = join(folder, "extension");
   cpSync(resolve(".pairline-build/chrome/extension"), extension, { recursive: true });
+  const manifestFile = join(extension, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestFile));
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "nativeMessaging"]);
+  assert.equal(manifest.content_scripts, undefined);
+  assert.equal(manifest.host_permissions, undefined);
+  // The headless browser cannot click its toolbar. Grant access only to the fixture origins.
+  manifest.host_permissions = ["https://new.contest.yandex.ru/*", "https://editor.test/*"];
+  writeFileSync(manifestFile, JSON.stringify(manifest));
   const workerFile = join(extension, "worker.js");
   writeFileSync(workerFile, "(" + mockNative + ")();\n" + readFileSync(workerFile, "utf8"));
   const contentFile = join(extension, "content.js");
@@ -55,13 +64,20 @@ test("Chrome extension in a clean Chromium profile", { timeout: 65000 }, async t
   const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent("serviceworker");
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
-    if (url.pathname === "/contests/41233/problems") return route.fulfill({ contentType: "text/html", body: pageHtml });
+    if (url.pathname === "/contests/41233/problems" || url.pathname === "/editor") {
+      return route.fulfill({ contentType: "text/html", body: pageHtml });
+    }
     if (url.pathname.startsWith("/vs/")) return route.fulfill({ path: resolve("node_modules/monaco-editor/min" + url.pathname) });
     return route.abort();
   });
   const preview = page.locator("pre span");
   const draft = page.getByLabel("Правка Pairline");
   const requests = () => worker.evaluate(() => globalThis.requests);
+  const toggle = () => worker.evaluate(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await globalThis.clickAction(tab);
+    return chrome.action.getBadgeText({ tabId: tab.id });
+  });
   const type = async code => {
     await page.keyboard.type(code);
     await preview.waitFor();
@@ -70,6 +86,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 65000 }, async t
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
   const field = page.locator("#input");
   await field.focus();
+  assert.equal(await toggle(), "ON");
   await type("name = input(");
   const [first] = await requests();
   assert.match(first.problem, /Привет всем!.*Формат ввода.*Как Вас зовут\?/s);
@@ -106,6 +123,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 65000 }, async t
   assert.ok(!(await requests()).some(item => item.code === "unrelated"));
   for (const exposed of [true, false]) {
     await page.goto(pageUrl);
+    assert.equal(await toggle(), "ON");
     await page.addScriptTag({ url: "/vs/loader.js" });
     await page.evaluate(exposed => new Promise(resolve => {
       require.config({ paths: { vs: "/vs" } });
@@ -136,5 +154,55 @@ test("Chrome extension in a clean Chromium profile", { timeout: 65000 }, async t
     await page.keyboard.press("Tab");
     assert.ok(!(await page.evaluate(() => instance.getValue())).includes(output));
   }
+  await page.goto("https://editor.test/editor");
+  const plain = page.locator("#other");
+  await plain.focus();
+  const before = (await requests()).length;
+  await page.keyboard.type("name = input(");
+  await page.waitForTimeout(650);
+  assert.equal((await requests()).length, before);
+  assert.equal(await toggle(), "ON");
+  await preview.waitFor();
+  assert.equal((await requests()).at(-1).problem, undefined);
+  await page.keyboard.press("Tab");
+  assert.equal(await plain.inputValue(), "name = input(" + output);
+  const second = await browser.newPage();
+  await second.route("**/*", route => route.fulfill({ contentType: "text/html", body: pageHtml }));
+  await second.goto("https://editor.test/editor");
+  await second.locator("#other").focus();
+  await second.keyboard.type("isolated");
+  await second.waitForTimeout(650);
+  assert.ok(!(await requests()).some(item => item.code === "isolated"));
+  await second.close();
+  await page.bringToFront();
+  await plain.focus();
+  await type("x");
+  assert.equal(await toggle(), "");
+  await preview.waitFor({ state: "hidden" });
+  const paused = (await requests()).length;
+  await page.keyboard.type("y");
+  await page.waitForTimeout(650);
+  assert.equal((await requests()).length, paused);
+  await page.locator("#code").evaluate(element => {
+    element.innerHTML = '<pre contenteditable="true" id="editable"></pre><input type="password" id="secret">';
+  });
+  const editable = page.locator("#editable");
+  await editable.focus();
+  assert.equal(await toggle(), "ON");
+  await type("name = input(");
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(() => document.querySelector("#editable").innerText.includes("Как Вас зовут?"));
+  assert.equal(await editable.innerText(), "name = input(" + output);
+  await page.locator("#secret").focus();
+  await page.keyboard.type("fixture");
+  await page.waitForTimeout(650);
+  assert.ok(!(await requests()).some(item => item.code?.includes("fixture")));
+  await page.reload();
+  await page.locator("#other").focus();
+  await page.keyboard.type("after-reload");
+  await page.waitForTimeout(650);
+  assert.ok(!(await requests()).some(item => item.code === "after-reload"));
+  assert.equal(await toggle(), "ON");
+  await preview.waitFor();
   assert.deepEqual(errors, []);
 });
