@@ -94,7 +94,10 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   const field = page.locator("#input");
   await field.focus();
   assert.equal(await toggle(), "ON");
-  await type("name = input(");
+  await page.keyboard.type("name = input(");
+  await page.waitForTimeout(650);
+  assert.equal((await requests()).length, 0, "A pause shorter than 1001ms must not trigger Codex");
+  await preview.waitFor();
   const [first] = await requests();
   assert.match(first.problem, /Привет всем!.*Формат ввода.*Как Вас зовут\?/s);
   assert.doesNotMatch(first.problem, /Отправить/);
@@ -115,7 +118,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.equal(await field.inputValue(), first.code + "xeditedold");
   const saved = (await requests()).length;
   await page.keyboard.press("Control+s");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.equal((await requests()).length, saved);
   await type("old");
   await page.keyboard.press("Tab");
@@ -130,7 +133,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.ok((await field.inputValue()).endsWith("slowx"));
   await page.locator("#other").focus();
   await page.keyboard.type("unrelated");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.ok(!(await requests()).some(item => item.code === "unrelated"));
   for (const exposed of [true, false]) {
     await page.goto(pageUrl);
@@ -141,7 +144,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
       require(["vs/editor/editor.main"], () => {
         monaco.languages.register({ id: "example_lang" });
         window.instance = monaco.editor.create(document.querySelector("#code"), {
-          language: exposed ? "example_lang" : "python", minimap: { enabled: false }, automaticLayout: true,
+          model: monaco.editor.createModel("", exposed ? "example_lang" : "python"), minimap: { enabled: false }, automaticLayout: true,
           quickSuggestions: false, suggestOnTriggerCharacters: false, autoClosingBrackets: "never",
         });
         if (!exposed) window.monaco = undefined;
@@ -178,6 +181,58 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
       await page.keyboard.press("Escape");
       assert.equal(await page.evaluate(() => instance.getValue()), "my_var =");
     } else {
+      // Changing the language while keeping the text/caret must invalidate the old preview.
+      await page.evaluate(() => { instance.setValue(""); instance.focus(); });
+      await type("stale");
+      assert.equal((await requests()).at(-1).language, "example_lang");
+      await page.evaluate(() => {
+        monaco.languages.register({ id: "changed_lang" });
+        monaco.editor.setModelLanguage(instance.getModel(), "changed_lang");
+      });
+      await page.keyboard.press("Tab");
+      assert.ok(!(await page.evaluate(() => instance.getValue())).includes(output));
+      await preview.waitFor({ state: "hidden" });
+      // Swapping the Monaco document without changing content or caret is stale too.
+      await page.evaluate(() => { instance.setValue(""); instance.focus(); });
+      await type("same");
+      await page.evaluate(() => {
+        const value = instance.getValue();
+        const position = instance.getPosition();
+        const model = monaco.editor.createModel(value, "changed_lang");
+        instance.setModel(model);
+        instance.setPosition(position);
+        instance.focus();
+      });
+      await page.keyboard.press("Tab");
+      assert.ok(!(await page.evaluate(() => instance.getValue())).includes(output));
+      await preview.waitFor({ state: "hidden" });
+      // Real Monaco autocomplete must win when its widget is open.
+      await page.evaluate(() => {
+        monaco.languages.register({ id: "native_completion" });
+        monaco.languages.registerCompletionItemProvider("native_completion", {
+          provideCompletionItems(_model, position) {
+            return { suggestions: [{
+              label: "nativeCandidate", kind: monaco.languages.CompletionItemKind.Function,
+              insertText: "nativeCandidate", range: {
+                startLineNumber: position.lineNumber, endLineNumber: position.lineNumber,
+                startColumn: 1, endColumn: position.column,
+              },
+            }] };
+          },
+        });
+        monaco.editor.setModelLanguage(instance.getModel(), "native_completion");
+        instance.setValue("");
+        instance.focus();
+      });
+      // Monaco can recreate its editor DOM when the model changes; explicitly select it again.
+      assert.equal(await toggle(), "");
+      assert.equal(await toggle(), "ON");
+      await type("native");
+      await page.evaluate(() => instance.trigger("keyboard", "editor.action.triggerSuggest", {}));
+      await page.locator(".suggest-widget.visible").waitFor();
+      await page.keyboard.press("Tab");
+      await page.waitForFunction(() => instance.getValue() === "nativeCandidate");
+      await preview.waitFor({ state: "hidden" });
       await page.evaluate(() => {
         monaco.languages.register({ id: "invalid@language" });
         monaco.editor.setModelLanguage(instance.getModel(), "invalid@language");
@@ -194,7 +249,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await plain.focus();
   const before = (await requests()).length;
   await page.keyboard.type("name = input(");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.equal((await requests()).length, before);
   assert.equal(await toggle(), "ON");
   await preview.waitFor();
@@ -206,7 +261,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await second.goto("https://editor.test/editor");
   await second.locator("#other").focus();
   await second.keyboard.type("isolated");
-  await second.waitForTimeout(650);
+  await second.waitForTimeout(1200);
   assert.ok(!(await requests()).some(item => item.code === "isolated"));
   await second.close();
   await page.bringToFront();
@@ -216,8 +271,35 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await preview.waitFor({ state: "hidden" });
   const paused = (await requests()).length;
   await page.keyboard.type("y");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.equal((await requests()).length, paused);
+  // Private-model editors must omit hidden lines/spans and use the same filtered cursor offset.
+  await page.locator("#code").evaluate(element => {
+    element.innerHTML = '<div class="cm-editor" tabindex="0" style="position:relative;font:16px monospace">'
+      + '<div class="cm-line">first<span style="display:none">HIDDEN_DISPLAY</span></div>'
+      + '<div style="opacity:0"><div class="cm-line">HIDDEN_LINE</div></div>'
+      + '<div class="cm-line"><span style="display:none">HIDDEN_PREFIX</span><span id="visible-code">abcd</span>'
+      + '<span style="visibility:hidden">HIDDEN_VISIBILITY</span><span style="opacity:0">HIDDEN_OPACITY</span></div>'
+      + '<div class="cm-cursor" style="position:absolute;width:1px;pointer-events:none"></div></div>';
+    const root = element.querySelector(".cm-editor");
+    const cursor = element.querySelector(".cm-cursor");
+    const range = document.createRange();
+    range.setStart(element.querySelector("#visible-code").firstChild, 2);
+    range.collapse(true);
+    const point = range.getBoundingClientRect();
+    const bounds = root.getBoundingClientRect();
+    cursor.style.left = (point.left - bounds.left) + "px";
+    cursor.style.top = (point.top - bounds.top) + "px";
+    cursor.style.height = point.height + "px";
+  });
+  await page.locator(".cm-editor").focus();
+  assert.equal(await toggle(), "ON");
+  await preview.waitFor();
+  const visible = (await requests()).filter(item => item.id).at(-1);
+  assert.equal(visible.code, "first\nabcd");
+  assert.equal(visible.cursor, "first\nab".length);
+  assert.equal(visible.insertOnly, true);
+  assert.equal(await toggle(), "");
   await page.locator("#code").evaluate(element => {
     element.innerHTML = '<pre contenteditable="true" id="editable"></pre><input type="password" id="secret">'
       + '<textarea id="notes"></textarea><div id="multiline" contenteditable="true"><div>first<span style="display:none">HIDDEN_DISPLAY</span><span style="visibility:hidden">HIDDEN_VISIBILITY</span><span style="opacity:0">HIDDEN_OPACITY</span></div><div><br></div><div>second</div></div>';
@@ -232,11 +314,11 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   const beforeNotes = (await requests()).length;
   await page.locator("#notes").focus();
   await page.keyboard.type("private notes");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.equal((await requests()).length, beforeNotes);
   await page.locator("#secret").focus();
   await page.keyboard.type("fixture");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.ok(!(await requests()).some(item => item.code?.includes("fixture")));
   assert.equal(await toggle(), "");
   await page.locator("#multiline").focus();
@@ -263,7 +345,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await page.reload();
   await page.locator("#other").focus();
   await page.keyboard.type("after-reload");
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1200);
   assert.ok(!(await requests()).some(item => item.code === "after-reload"));
   assert.equal(await toggle(), "ON");
   await preview.waitFor();

@@ -12,6 +12,9 @@ interface Query {
   edit?: Edit;
   expected?: string;
   cursor?: number;
+  language?: string;
+  modelId?: string;
+  modelVersion?: number;
 }
 
 // Only the page world can access a Monaco instance. This bridge has no extension privileges.
@@ -29,18 +32,20 @@ function queryEditor(event: Event): void {
   if (!instance) return;
   const model = instance.getModel();
   const selection = instance.getSelection();
-  if (!model || !selection?.isEmpty() || instance.getSelections()?.length !== 1) return;
+  if (!model || model.isDisposed() || !selection?.isEmpty() || instance.getSelections()?.length !== 1) return;
   const cursor = model.getOffsetAt(selection.getPosition());
   const text = model.getValue();
   if (query.edit) {
-    respond(text === query.expected && cursor === query.cursor && apply(instance, model, query.edit));
+    respond(text === query.expected && cursor === query.cursor
+      && model.getLanguageId() === query.language && model.id === query.modelId
+      && model.getVersionId() === query.modelVersion && apply(instance, model, query.edit));
     return;
   }
   const position = instance.getScrolledVisiblePosition(selection.getPosition());
   if (!position) return;
   const bounds = root.getBoundingClientRect();
   respond({
-    text, cursor, language: model.getLanguageId(),
+    text, cursor, language: model.getLanguageId(), modelId: model.id, modelVersion: model.getVersionId(),
     x: bounds.left + position.left, y: bounds.top + position.top + position.height,
   });
 }
