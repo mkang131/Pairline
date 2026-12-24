@@ -77,6 +77,12 @@ function editableText(root: HTMLElement, range: Range): { text: string; cursor?:
   let text = "";
   let cursor: number | undefined;
   let lineBreak = false;
+  const blockSelector = "div,p,pre,li,blockquote,h1,h2,h3,h4,h5,h6";
+  function placeholderBreak(node: Node): boolean {
+    const parent = node.parentElement;
+    return node instanceof HTMLBRElement && !!parent && parent.childNodes.length === 1
+      && (parent === root || parent.matches(blockSelector));
+  }
   function visit(node: Node): void {
     if (node instanceof Text) {
       if (lineBreak) text += "\n";
@@ -87,21 +93,23 @@ function editableText(root: HTMLElement, range: Range): { text: string; cursor?:
     }
     if (!(node instanceof HTMLElement) || node.hidden || node.matches("script,style,[contenteditable=false]")) return;
     if (node instanceof HTMLBRElement) {
-      text += "\n";
+      if (lineBreak) text += "\n";
+      // A lone BR is the browser's placeholder for an empty editable line.
+      if (!placeholderBreak(node)) text += "\n";
       lineBreak = false;
       return;
     }
-    const block = node !== root && node.matches("div,p,pre,li,blockquote,h1,h2,h3,h4,h5,h6");
+    const block = node !== root && node.matches(blockSelector);
     if (block && text && !text.endsWith("\n")) lineBreak = true;
     for (let index = 0; index <= node.childNodes.length; index++) {
       if (node === range.startContainer && index === range.startOffset) cursor = text.length + Number(lineBreak);
       const child = node.childNodes[index];
       if (child) visit(child);
     }
-    if (block) lineBreak = !text.endsWith("\n");
+    if (block) lineBreak = !text.endsWith("\n") || (node.firstChild !== null && placeholderBreak(node.firstChild));
   }
   visit(root);
-  return { text, cursor };
+  return { text, cursor: cursor === undefined ? undefined : Math.min(cursor, text.length) };
 }
 
 // Bundled editors may expose only the rendered lines. In that case only insert at the caret.

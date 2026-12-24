@@ -71,11 +71,28 @@ test("native host validates, cancels and forwards the task to Codex", { timeout:
   child.stdin.write(frame({ ...request, id: 6, code: manyLines, cursor: manyLines.length, problem }));
   const lineReply = await nextReply();
   assert.equal(lineReply.edit.start, manyLines.lastIndexOf("value"));
+  // A cancelled, unresponsive Codex turn closes its connection after 1.5s.
+  // The replacement must wait and run on a new connection, not be killed by the old one.
+  const hungCode = "// slow-cancel\n  return value;";
+  child.stdin.write(frame({ ...request, id: 7, code: hungCode, cursor: hungCode.length }));
+  const deadline = Date.now() + 5000;
+  while (!readFileSync(events, "utf8").includes("slow-cancel")) {
+    assert.ok(Date.now() < deadline, "Expected unresponsive turn to start");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const freshCode = "// slow-new\n  return value;";
+  child.stdin.write(Buffer.concat([frame({ cancel: 7 }),
+    frame({ ...request, id: 8, code: freshCode, cursor: freshCode.length })]));
+  const recovered = await nextReply();
+  assert.equal(recovered.id, 8);
+  assert.equal(recovered.edit?.after, "Math.min(\n    value, limit)");
   child.stdin.end();
   assert.equal((await once(child, "exit"))[0], 0);
   const eventsLog = readFileSync(events, "utf8").trim().split("\n").map(line => JSON.parse(line));
   const turns = eventsLog.filter(event => event.method === "turn/start");
-  assert.equal(turns.length, 4);
+  assert.equal(turns.length, 6);
+  assert.match(turns[4].input.excerpt.join("\n"), /slow-cancel/);
+  assert.match(turns[5].input.excerpt.join("\n"), /slow-new/);
   assert.match(turns[2].input.problem, /^Начало.*Конец$/s);
   assert.equal(turns[2].input.cursor.column, 16);
   assert.ok(Buffer.byteLength(JSON.stringify(turns[2].input)) <= 24000);

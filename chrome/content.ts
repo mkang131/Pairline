@@ -31,6 +31,7 @@ ui.innerHTML = `
   <div role="status"></div>
   <pre hidden><del></del><span></span></pre>
   <textarea aria-label="Правка Pairline" maxlength="3000" spellcheck="false" hidden></textarea>
+  <button id="retry" hidden>Повторить запрос</button>
   <section hidden>
     <button id="accept">Tab · Принять</button><button id="edit">Изменить</button><button id="dismiss">Esc</button>
   </section>`;
@@ -40,11 +41,13 @@ const draft = ui.querySelector("textarea")!;
 const actions = ui.querySelector("section")!;
 const accept = ui.querySelector<HTMLButtonElement>("#accept")!;
 const editButton = ui.querySelector<HTMLButtonElement>("#edit")!;
+const retryButton = ui.querySelector<HTMLButtonElement>("#retry")!;
 panel.style.display = "none";
 
 let port: chrome.runtime.Port | undefined;
 let timer: number | undefined;
 let pending: Pending | undefined;
+let retryable: Pending | undefined;
 let sequence = 0;
 let applying = false;
 let composing = false;
@@ -57,6 +60,8 @@ function hide(): void {
   clearTimeout(timer);
   if (pending && !pending.edit) port?.postMessage({ cancel: pending.id });
   pending = undefined;
+  retryable = undefined;
+  retryButton.hidden = true;
   draft.hidden = true;
   preview.hidden = true;
   actions.hidden = true;
@@ -64,10 +69,12 @@ function hide(): void {
   panel.style.display = "none";
 }
 
-function notice(state: State, message: string): void {
+function notice(state: State, message: string, retry?: Pending): void {
   hide();
+  retryable = retry;
+  retryButton.hidden = !retry;
   show(state, message);
-  timer = window.setTimeout(hide, 5000);
+  if (!retry) timer = window.setTimeout(hide, 5000);
 }
 
 function show(state: State, message: string): void {
@@ -95,7 +102,7 @@ function receive(response: Response): void {
   clearTimeout(timer);
   if (!current(request) || !request.state.root.contains(document.activeElement)) return hide();
   const { edit, error } = response;
-  if (error) return notice(request.state, error);
+  if (error) return notice(request.state, error, request);
   if (!edit) return notice(request.state, "Codex не предложил продолжение.");
   if (typeof edit.after !== "string" || edit.after.length > 3000
     || !Number.isInteger(edit.start) || !Number.isInteger(edit.end)
@@ -137,7 +144,7 @@ function request(input: HTMLElement): void {
   pending = { id, page: location.href, problem: task, state, offset };
   show(state, "Pairline · Codex…");
   timer = window.setTimeout(() => {
-    if (pending?.id === id && !pending.edit) notice(state, "Время ожидания истекло. Повторите запрос.");
+    if (pending?.id === id && !pending.edit) notice(state, "Время ожидания истекло.", pending);
   }, 15000);
   if (!port) {
     port = chrome.runtime.connect({ name: "pairline" });
@@ -186,7 +193,7 @@ async function commit(): Promise<void> {
 }
 
 function dismiss(): void {
-  const input = pending?.state.input;
+  const input = (pending ?? retryable)?.state.input;
   hide();
   input?.focus({ preventScroll: true });
 }
@@ -202,6 +209,15 @@ editButton.onclick = () => {
   draft.focus();
   draft.select();
 };
+retryButton.onclick = () => {
+  const previous = retryable;
+  if (!previous) return;
+  hide();
+  previous.state.input.focus({ preventScroll: true });
+  if (!current(previous)) return;
+  lastText = undefined;
+  request(previous.state.input);
+};
 accept.onclick = commit;
 ui.querySelector<HTMLButtonElement>("#dismiss")!.onclick = dismiss;
 ui.addEventListener("mousedown", event => {
@@ -210,7 +226,7 @@ ui.addEventListener("mousedown", event => {
 
 window.addEventListener("keydown", event => {
   if (!event.isTrusted || event.isComposing || event.altKey || event.shiftKey || event.ctrlKey || event.metaKey) return;
-  if (event.key === "Escape" && pending) {
+  if (event.key === "Escape" && (pending || retryable)) {
     event.preventDefault();
     event.stopImmediatePropagation();
     dismiss();

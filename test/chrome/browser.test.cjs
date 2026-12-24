@@ -26,7 +26,7 @@ function mockNative() {
         requests.push(message);
         if (!message.id) return;
         const { id, code, cursor } = message;
-        if (code === "timeout") return;
+        if (code === "timeout" && requests.filter(item => item.code === code).length === 1) return;
         if (code === "noedit") return reply({ id });
         const after = '"Как Вас зовут?\\n")';
         const edit = { start: cursor, end: cursor, before: "", after };
@@ -216,7 +216,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.equal((await requests()).length, paused);
   await page.locator("#code").evaluate(element => {
     element.innerHTML = '<pre contenteditable="true" id="editable"></pre><input type="password" id="secret">'
-      + '<textarea id="notes"></textarea><div id="multiline" contenteditable="true"><div>first</div><div>second</div></div>';
+      + '<textarea id="notes"></textarea><div id="multiline" contenteditable="true"><div>first</div><div><br></div><div>second</div></div>';
   });
   const editable = page.locator("#editable");
   await editable.focus();
@@ -241,8 +241,21 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await preview.waitFor();
   await type("x");
   const multiline = (await requests()).at(-1);
-  assert.equal(multiline.code, "first\nsecondx");
+  assert.equal(multiline.code, "first\n\nsecondx");
   assert.equal(multiline.cursor, multiline.code.length);
+  await page.evaluate(() => {
+    const blank = document.querySelector("#multiline div:nth-child(2)");
+    const range = document.createRange();
+    range.setStart(blank, 0);
+    range.collapse(true);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await type("z");
+  const inBlankLine = (await requests()).at(-1);
+  assert.equal(inBlankLine.code, "first\nz\nsecondx");
+  assert.equal(inBlankLine.cursor, "first\nz".length);
   await page.reload();
   await page.locator("#other").focus();
   await page.keyboard.type("after-reload");
@@ -259,5 +272,12 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   const timedOut = (await requests()).find(item => item.code === "timeout");
   await page.getByText(/Время ожидания истекло/).waitFor({ timeout: 18000 });
   assert.ok((await requests()).some(item => item.cancel === timedOut.id));
+  // Retry the same snapshot without modifying the code.
+  await page.getByRole("button", { name: "Повторить запрос" }).click();
+  await preview.waitFor();
+  const retried = (await requests()).filter(item => item.code === "timeout");
+  assert.equal(retried.length, 2);
+  assert.notEqual(retried[0].id, retried[1].id);
+  assert.equal(await plain.inputValue(), "timeout");
   assert.deepEqual(errors, []);
 });
