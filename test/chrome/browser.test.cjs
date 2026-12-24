@@ -24,6 +24,9 @@ function mockNative() {
       onDisconnect: { addListener: () => {} }, disconnect() {},
       postMessage(message) {
         requests.push(message);
+        if (message.type === "listModels") return reply({ type: "listModels", models: [
+          { model: "test-light", displayName: "Test Light" }, { model: "test-power", displayName: "Test Power" },
+        ] });
         if (!message.id) return;
         const { id, code, cursor } = message;
         if (code === "timeout" && requests.filter(item => item.code === code).length === 1) return;
@@ -44,7 +47,8 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   cpSync(resolve(".pairline-build/chrome/extension"), extension, { recursive: true });
   const manifestFile = join(extension, "manifest.json");
   const manifest = JSON.parse(readFileSync(manifestFile));
-  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "nativeMessaging"]);
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "nativeMessaging", "storage"]);
+  assert.equal(manifest.options_ui.page, "options.html");
   assert.equal(manifest.content_scripts, undefined);
   assert.equal(manifest.host_permissions, undefined);
   // The headless browser cannot click its toolbar. Grant access only to the fixture origins.
@@ -216,7 +220,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.equal((await requests()).length, paused);
   await page.locator("#code").evaluate(element => {
     element.innerHTML = '<pre contenteditable="true" id="editable"></pre><input type="password" id="secret">'
-      + '<textarea id="notes"></textarea><div id="multiline" contenteditable="true"><div>first</div><div><br></div><div>second</div></div>';
+      + '<textarea id="notes"></textarea><div id="multiline" contenteditable="true"><div>first<span style="display:none">HIDDEN_DISPLAY</span><span style="visibility:hidden">HIDDEN_VISIBILITY</span><span style="opacity:0">HIDDEN_OPACITY</span></div><div><br></div><div>second</div></div>';
   });
   const editable = page.locator("#editable");
   await editable.focus();
@@ -279,5 +283,23 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.equal(retried.length, 2);
   assert.notEqual(retried[0].id, retried[1].id);
   assert.equal(await plain.inputValue(), "timeout");
+
+  // The actual extension options page lists the models from the native host,
+  // saves the selection, and the worker forwards it with the next request.
+  const options = await browser.newPage();
+  const optionsUrl = "chrome-extension://" + new URL(worker.url()).hostname + "/options.html";
+  await options.goto(optionsUrl);
+  const model = options.locator("#model");
+  await options.getByText("Test Power (test-power)").waitFor({ state: "attached" });
+  await model.selectOption("test-power");
+  await options.getByText(/Модель сохранена/).waitFor();
+  await options.reload();
+  await options.getByText("Test Power (test-power)").waitFor({ state: "attached" });
+  assert.equal(await model.inputValue(), "test-power");
+  await options.close();
+  await page.bringToFront();
+  await plain.focus();
+  await type("x");
+  assert.equal((await requests()).filter(item => item.id).at(-1).model, "test-power");
   assert.deepEqual(errors, []);
 });

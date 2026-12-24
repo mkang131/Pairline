@@ -11,7 +11,7 @@ async function main() {
   mkdirSync(extension, { recursive: true });
   mkdirSync(host, { recursive: true });
   await build({
-    entryPoints: ["worker", "editor", "content"].map(name => join(__dirname, name + ".ts")),
+    entryPoints: ["worker", "editor", "content", "options"].map(name => join(__dirname, name + ".ts")),
     outdir: extension, bundle: true, target: "chrome120", format: "iife",
   });
   await build({
@@ -20,6 +20,7 @@ async function main() {
     define: { PAIRLINE_VERSION: JSON.stringify(manifest.version) },
   });
   copyFileSync(join(__dirname, "manifest.json"), join(extension, "manifest.json"));
+  copyFileSync(join(__dirname, "options.html"), join(extension, "options.html"));
   copyFileSync(join(__dirname, "launcher.cs"), join(host, "launcher.cs"));
   copyFileSync(join(__dirname, "install.ps1"), join(target, "install.ps1"));
   const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex")

@@ -108,6 +108,21 @@ exports.run = async () => {
   shortEditor.selection = new vscode.Selection(unrelated, unrelated);
   await command("acceptInline");
   assert.doesNotMatch(source.getText(), /Math\.min/, "Ушедший от подсказки курсор не применяет старую правку по Tab");
+
+  // A nonempty selection hides the inline preview. Acceptance must open a diff first,
+  // even when the underlying edit is short.
+  shortEditor.selection = new vscode.Selection(new vscode.Position(0, 0), new vscode.Position(0, 3));
+  const beforeHidden = source.getText();
+  await suggestedAfter(() => command("suggest"));
+  await command("accept");
+  const hiddenDiff = await diffDocument();
+  assert.ok(hiddenDiff?.getText().includes("Math.min"));
+  assert.equal(source.getText(), beforeHidden, "Скрытая короткая правка требует предварительного просмотра");
+  await command("accept");
+  assert.match(source.getText(), /return Math\.min\(value, limit\);/);
+  await vscode.commands.executeCommand("undo");
+  assert.equal(source.getText(), beforeHidden);
+
   shortEditor.selection = new vscode.Selection(new vscode.Position(0, 0), new vscode.Position(0, 0));
   await suggestedAfter(() => command("suggest"));
   await command("acceptInline");

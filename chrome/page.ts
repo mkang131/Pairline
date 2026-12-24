@@ -15,6 +15,13 @@ const editorSelector = ".monaco-editor, .cm-editor, .ace_editor, .CodeMirror";
 export const inputSelector = editorSelector + ", textarea, [contenteditable=true], [contenteditable=plaintext-only], [contenteditable='']";
 const contest = location.origin === "https://new.contest.yandex.ru" && taskPath.test(location.pathname);
 
+function hidden(element: HTMLElement): boolean {
+  if (element.hidden) return true;
+  const style = getComputedStyle(element);
+  return style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse"
+    || style.contentVisibility === "hidden" || Number(style.opacity) === 0;
+}
+
 export function editorRoot(input: HTMLElement): HTMLElement | null {
   const root = input.closest<HTMLElement>(editorSelector) ?? input.closest<HTMLElement>(inputSelector);
   if (!root || root.closest("form[role=search], [aria-disabled=true], [aria-readonly=true]")) return null;
@@ -40,7 +47,7 @@ function queryEditor<T>(root: HTMLElement, detail: object): T | undefined {
 export function read(input: HTMLElement): State | undefined {
   if (!input.isConnected) return;
   const root = editorRoot(input);
-  if (!root) return;
+  if (!root || hidden(root)) return;
   const bounds = root.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   if (root.matches(".monaco-editor")) {
@@ -91,7 +98,7 @@ function editableText(root: HTMLElement, range: Range): { text: string; cursor?:
       text += node.data;
       return;
     }
-    if (!(node instanceof HTMLElement) || node.hidden || node.matches("script,style,[contenteditable=false]")) return;
+    if (!(node instanceof HTMLElement) || node.matches("script,style,[contenteditable=false]") || hidden(node)) return;
     if (node instanceof HTMLBRElement) {
       if (lineBreak) text += "\n";
       // A lone BR is the browser's placeholder for an empty editable line.

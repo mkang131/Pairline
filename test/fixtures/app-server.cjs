@@ -23,11 +23,15 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line =
         secondary: { usedPercent: 49, windowDurationMins: 10080, resetsAt: 1782086400 },
       } });
     }
-    case "model/list": return reply({ data: [], nextCursor: null });
+    case "model/list": return reply({ data: [
+      { model: "test-light", displayName: "Test Light", hidden: false, isDefault: true, supportedReasoningEfforts: [] },
+      { model: "test-power", displayName: "Test Power", hidden: false, isDefault: false, supportedReasoningEfforts: [] },
+      { model: "hidden-test", displayName: "Hidden", hidden: true, isDefault: false, supportedReasoningEfforts: [] },
+    ], nextCursor: null });
     case "config/read": return reply({ config: { mcp_servers: {} } });
     case "thread/start": {
       const threadId = `thread-${++threads}`;
-      log(method, { threadId, instructions: params.developerInstructions });
+      log(method, { threadId, model: params.model, instructions: params.developerInstructions });
       // The first allocation outlives its caller, exercising late unsubscribe.
       if (threads === 1) return setTimeout(() => reply({ thread: { id: threadId } }), 1100);
       return reply({ thread: { id: threadId } });
