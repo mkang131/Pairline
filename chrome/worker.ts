@@ -1,44 +1,77 @@
-import { hostName, validModel, validRequest, type ModelListResponse, type Request } from "./protocol";
+import { hostName, isContestTask, validModel, validRequest, type ModelListResponse, type Request } from "./protocol";
 
-const toggling = new Set<number>();
 const off = "Pairline · Включить автодополнение на этой вкладке";
+const on = "Pairline · Выключить автодополнение на этой вкладке";
+const contestKey = (tabId: number) => "contest:" + tabId;
+const operations = new Map<number, Promise<void>>();
 
-// The content script owns the session, even when Chrome resets the toolbar title.
+// Serialize navigation and toolbar clicks so a delayed reinjection cannot undo an explicit stop.
+function runForTab(tabId: number, action: () => Promise<void>): Promise<void> {
+  const operation = (operations.get(tabId) ?? Promise.resolve()).then(action).catch(async () => {
+    await chrome.storage.session.remove(contestKey(tabId));
+    await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => {});
+    await chrome.action.setTitle({ tabId, title: "Pairline · Chrome не разрешает доступ к этой странице" }).catch(() => {});
+  });
+  operations.set(tabId, operation);
+  return operation.finally(() => {
+    if (operations.get(tabId) === operation) operations.delete(tabId);
+  });
+}
+
 async function stop(tabId: number): Promise<boolean> {
   const stopped = await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => false);
   await chrome.action.setTitle({ tabId, title: off });
   return stopped === true;
 }
 
-async function toggle(tab: chrome.tabs.Tab): Promise<void> {
-  const tabId = tab.id;
-  if (tabId === undefined || toggling.has(tabId)) return;
-  toggling.add(tabId);
-  try {
-    if (await stop(tabId)) return;
-    if (!/^https?:\/\//.test(tab.url ?? "")) throw new Error("Unsupported page");
-    // Choose a single document even if the page embeds several editable frames.
-    const frames = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: () => document.hasFocus() && document.activeElement?.tagName !== "IFRAME",
-    });
-    const frame = frames.find(item => item.result) ?? frames.find(item => item.frameId === 0);
-    if (!frame) throw new Error("No accessible editor frame");
-    const target = { tabId, documentIds: [frame.documentId] };
-    await chrome.scripting.executeScript({ target, files: ["editor.js"], world: "MAIN" });
-    await chrome.scripting.executeScript({ target, files: ["content.js"] });
-    await chrome.action.setTitle({ tabId, title: "Pairline · Выключить автодополнение на этой вкладке" });
-  } catch {
-    await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => {});
-    await chrome.action.setTitle({ tabId, title: "Pairline · Chrome не разрешает доступ к этой странице" }).catch(() => {});
-  } finally {
-    toggling.delete(tabId);
-  }
+async function inject(tabId: number): Promise<void> {
+  // Choose a single document even if the page embeds several editable frames.
+  const frames = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func: () => document.hasFocus() && document.activeElement?.tagName !== "IFRAME",
+  });
+  const frame = frames.find(item => item.result) ?? frames.find(item => item.frameId === 0);
+  if (!frame) throw new Error("No accessible editor frame");
+  const target = { tabId, documentIds: [frame.documentId] };
+  await chrome.scripting.executeScript({ target, files: ["editor.js"], world: "MAIN" });
+  await chrome.scripting.executeScript({ target, files: ["content.js"] });
+  await chrome.action.setTitle({ tabId, title: on });
 }
 
-chrome.action.onClicked.addListener(toggle);
-chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.status === "loading" || change.url !== undefined) void stop(tabId).catch(() => {});
+chrome.action.onClicked.addListener(tab => {
+  const tabId = tab.id;
+  if (tabId === undefined) return;
+  return runForTab(tabId, async () => {
+    const key = contestKey(tabId);
+    const enabled = (await chrome.storage.session.get(key))[key] === true;
+    if (enabled) await chrome.storage.session.remove(key);
+    if (await stop(tabId) || enabled) return;
+    if (!/^https?:\/\//.test(tab.url ?? "")) throw new Error("Unsupported page");
+    await inject(tabId);
+    if (isContestTask(tab.url)) await chrome.storage.session.set({ [key]: true });
+  });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (!change.status && change.url === undefined) return;
+  runForTab(tabId, async () => {
+    const key = contestKey(tabId);
+    const enabled = (await chrome.storage.session.get(key))[key] === true;
+    if (!enabled || !isContestTask(tab.url)) {
+      if (enabled) await chrome.storage.session.remove(key);
+      if (change.status === "loading" || change.url !== undefined || enabled) await stop(tabId);
+      return;
+    }
+    // A same-document navigation keeps the existing listeners. A reload needs a new script.
+    if (tab.status !== "complete") return;
+    const running = await chrome.tabs.sendMessage(tabId, { type: "contestNavigation" }).catch(() => false);
+    if (running) await chrome.action.setTitle({ tabId, title: on });
+    else await inject(tabId);
+  });
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  runForTab(tabId, () => chrome.storage.session.remove(contestKey(tabId)));
 });
 
 chrome.runtime.onMessage.addListener((message, sender) => {

@@ -77,7 +77,7 @@ async function openBrowser(t) {
   const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent("serviceworker");
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
-    if (url.pathname === "/contests/41233/problems" || url.pathname === "/editor") {
+    if (url.pathname === "/contests/41233/problems" || url.pathname === "/editor" || url.pathname === "/contests/41233/start") {
       return route.fulfill({ contentType: "text/html", body: pageHtml });
     }
     if (url.pathname.startsWith("/vs/")) return route.fulfill({ path: resolve("node_modules/monaco-editor/min" + url.pathname) });
@@ -167,55 +167,117 @@ test("Silent Tab completion types graphemes and stops on interaction or stale co
   assert.deepEqual(errors, []);
 });
 
-test("Navigation and editor replacement stop the old session", { timeout: 35000 }, async t => {
-  const { page, requests, enabled, toggle, type, errors, waitForReply } = await openBrowser(t);
+test("Contest navigation retains only the active tab and invalidates the previous task", { timeout: 35000 }, async t => {
+  const { page, requests, enabled, toggle, type, errors } = await openBrowser(t);
   const sent = async () => (await requests()).filter(item => item.id);
   await page.goto(pageUrl);
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
   const field = page.locator("#input");
   await field.focus();
   assert.equal(await toggle(), true);
-  await type("my_var =");
-  await page.keyboard.press("Escape");
+  await type("name = input(");
   await page.evaluate(() => {
     history.pushState({}, "", "?id=2");
     document.querySelector("article p").textContent = "Введите число";
     document.querySelector("#input").value = "";
   });
-  await page.keyboard.type("my_var =");
-  await page.waitForTimeout(1200);
-  assert.equal(await enabled(), false);
-  assert.equal((await sent()).length, 1, "The inactive tab must not send requests");
-  assert.equal(await toggle(), true);
-  await waitForReply();
+  await type("name = input(");
+  assert.equal(await enabled(), true);
   const next = await sent();
   assert.equal(next.length, 2);
   assert.equal(next[1].code, next[0].code);
   assert.match(next[1].problem, /Введите число/);
-  await type("x");
-  assert.equal((await sent()).length, 3, "Only one listener may send a request");
-  assert.equal(await page.getByText(/Pairline|Codex|Принять/).count(), 0);
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(value => document.querySelector("#input").value === value, next[1].code + output);
 
-  // Some task sites reuse the URL and replace only the displayed problem.
+  // A new task can reuse the URL and replace only the condition and the editor.
   await page.evaluate(() => {
     document.querySelector("article p").textContent = "Введите строку";
     document.querySelector("#input").value = "";
   });
-  await type("my_var =x");
+  await type("name = input(");
   assert.match((await sent()).at(-1).problem, /Введите строку/);
   await page.keyboard.type("slow");
-  await page.waitForTimeout(1100);
+  await page.keyboard.press("Tab");
+  await page.waitForTimeout(100);
   const pending = (await sent()).at(-1);
+  assert.ok(pending.code.endsWith("slow"));
   await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
+  await field.focus();
+  await type("new editor");
+  assert.equal(await enabled(), true);
+  assert.ok((await requests()).some(item => item.cancel === pending.id));
+  assert.equal(await field.inputValue(), "new editor");
+  assert.equal((await sent()).filter(item => item.code === "new editor").length, 1);
+
+  await page.goto(pageUrl.replace("id=1", "id=3"));
+  await page.waitForTimeout(250);
+  assert.equal(await enabled(), true);
+  await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
+  await field.focus();
+  await type("after reload");
+  assert.equal((await sent()).filter(item => item.code === "after reload").length, 1);
+  assert.equal(await toggle(), false);
+  await page.reload();
+  await page.waitForTimeout(250);
+  assert.equal(await enabled(), false);
+  assert.equal(await toggle(), true);
+  await page.goto("https://new.contest.yandex.ru/contests/41233/start");
+  await page.waitForTimeout(250);
+  assert.equal(await enabled(), false);
+  await page.goto(pageUrl);
+  await page.waitForTimeout(250);
+  assert.equal(await enabled(), false);
+  assert.deepEqual(errors, []);
+});
+
+test("Tab requests or accepts a pending Contest completion without a second press", { timeout: 35000 }, async t => {
+  const { page, requests, toggle, errors } = await openBrowser(t);
+  await page.goto(pageUrl);
+  await page.locator("#code").evaluate(element => { element.innerHTML = '<textarea id="input"></textarea>'; });
+  const field = page.locator("#input");
+  await field.focus();
+  assert.equal(await toggle(), true);
+  for (const [prefix, wait] of [["", 0], ["name = input(", 0], ["slow", 1080]]) {
+    await field.fill("");
+    await page.keyboard.type(prefix);
+    if (wait) await page.waitForTimeout(wait);
+    await page.keyboard.press("Tab");
+    await page.waitForFunction(value => document.querySelector("#input").value === value, prefix + output);
+    assert.equal((await requests()).filter(item => item.code === prefix).length, 1);
+  }
+
+  for (const action of ["Escape", "x", "navigation", "blur"]) {
+    await field.fill("slow");
+    await page.keyboard.press("Tab");
+    await page.waitForTimeout(100);
+    if (action === "navigation") await page.evaluate(() => history.pushState({}, "", "?id=4"));
+    else if (action === "blur") await page.locator("#other").focus();
+    else await page.keyboard.press(action);
+    await page.waitForTimeout(1200);
+    assert.equal(await field.inputValue(), action === "x" ? "slowx" : "slow");
+    await field.focus();
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("Other sites stop at navigation and editor replacement", { timeout: 20000 }, async t => {
+  const { page, requests, enabled, toggle, type, errors } = await openBrowser(t);
+  await page.goto("https://editor.test/editor");
+  const field = page.locator("#other");
+  await field.focus();
+  assert.equal(await toggle(), true);
+  await type("alpha");
+  await page.evaluate(() => history.pushState({}, "", "?id=2"));
+  await page.waitForTimeout(250);
+  assert.equal(await enabled(), false);
+  assert.equal(await toggle(), true);
+  await page.locator("#other").evaluate(element => { element.outerHTML = '<textarea id="other"></textarea>'; });
   await field.focus();
   await page.keyboard.type("new editor");
   await page.waitForTimeout(1200);
   assert.equal(await enabled(), false);
-  assert.ok((await requests()).some(item => item.cancel === pending.id));
-  assert.ok(!(await sent()).some(item => item.code === "new editor"));
-  assert.equal(await toggle(), true);
-  await waitForReply();
-  assert.equal((await sent()).at(-1).code, "new editor");
+  assert.ok(!(await requests()).some(item => item.code === "new editor"));
   assert.deepEqual(errors, []);
 });
 
@@ -252,7 +314,6 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   await type("old");
   await page.keyboard.press("Tab");
   assert.equal(await field.inputValue(), first.code + "xoldold", "A hidden replacement must be ignored");
-  assert.equal(await field.evaluate(element => element === document.activeElement), false);
   await field.focus();
   await page.keyboard.type("slow");
   await page.waitForTimeout(1100);
@@ -261,7 +322,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.ok((await requests()).at(-1).code.endsWith("slowx"));
   assert.ok((await requests()).some(item => item.cancel));
   await page.evaluate(() => { history.pushState({}, "", "?id=2"); });
-  await page.keyboard.press("Tab");
+  await page.keyboard.press("Escape");
   assert.ok((await field.inputValue()).endsWith("slowx"));
   await page.locator("#other").focus();
   await page.keyboard.type("unrelated");
@@ -269,7 +330,8 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
   assert.ok(!(await requests()).some(item => item.code === "unrelated"));
   for (const exposed of [true, false]) {
     await page.goto(pageUrl);
-    assert.equal(await toggle(), true);
+    await page.waitForTimeout(250);
+    assert.equal(await enabled(), true);
     await page.addScriptTag({ url: "/vs/loader.js" });
     await page.evaluate(exposed => new Promise(resolve => {
       require.config({ paths: { vs: "/vs" } });
@@ -354,9 +416,7 @@ test("Chrome extension in a clean Chromium profile", { timeout: 90000 }, async t
         instance.setValue("");
         instance.focus();
       });
-      // Monaco can recreate its editor DOM when the model changes; explicitly select it again.
-      if (await enabled()) assert.equal(await toggle(), false);
-      assert.equal(await toggle(), true);
+      assert.equal(await enabled(), true);
       await type("native");
       await page.evaluate(() => instance.trigger("keyboard", "editor.action.triggerSuggest", {}));
       await page.locator(".suggest-widget.visible").waitFor();
