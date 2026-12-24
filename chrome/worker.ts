@@ -8,16 +8,19 @@ async function setStatus(tabId: number, text: string, title: string): Promise<vo
   await chrome.action.setTitle({ tabId, title });
 }
 
+// Chrome can clear the badge while the same document is still running its content script.
+async function stop(tabId: number): Promise<boolean> {
+  const stopped = await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => false);
+  await setStatus(tabId, "", off);
+  return stopped === true;
+}
+
 async function toggle(tab: chrome.tabs.Tab): Promise<void> {
   const tabId = tab.id;
   if (tabId === undefined || toggling.has(tabId)) return;
   toggling.add(tabId);
   try {
-    if (await chrome.action.getBadgeText({ tabId }) === "ON") {
-      await chrome.tabs.sendMessage(tabId, { type: "disable" }).catch(() => {});
-      await setStatus(tabId, "", off);
-      return;
-    }
+    if (await stop(tabId)) return;
     if (!/^https?:\/\//.test(tab.url ?? "")) throw new Error("Unsupported page");
     // Choose a single document even if the page embeds several editable frames.
     const frames = await chrome.scripting.executeScript({
@@ -41,7 +44,13 @@ async function toggle(tab: chrome.tabs.Tab): Promise<void> {
 
 chrome.action.onClicked.addListener(toggle);
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.status === "loading") void setStatus(tabId, "", off).catch(() => {});
+  if (change.status === "loading" || change.url !== undefined) void stop(tabId).catch(() => {});
+});
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  const tabId = sender.tab?.id;
+  if (message?.type !== "editorDetached" || sender.id !== chrome.runtime.id || tabId === undefined) return;
+  void setStatus(tabId, "", "Pairline · Редактор изменился. Включите подсказки заново.").catch(() => {});
 });
 
 // Only the extension's options page may request the account's model catalog.
